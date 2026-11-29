@@ -385,7 +385,20 @@ async function startServer() {
   });
 
   const server = http.createServer(app);
-  const wss = new WebSocketServer({ server, path: '/ws/party' });
+  const wss = new WebSocketServer({ noServer: true });
+
+  server.on('upgrade', (request, socket, head) => {
+    try {
+      const pathname = new URL(request.url || '/', 'http://localhost').pathname;
+      if (pathname === '/ws/party') {
+        wss.handleUpgrade(request, socket, head, (ws) => {
+          wss.emit('connection', ws, request);
+        });
+      }
+    } catch {
+      // Leave non-party upgrades untouched so Vite HMR can handle them
+    }
+  });
 
   wss.on('connection', (ws) => {
     const fallbackClientId = `c-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
@@ -658,10 +671,13 @@ async function startServer() {
 
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
+    const hmrDisabled = process.env.DISABLE_HMR === 'true';
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
-        hmr: process.env.DISABLE_HMR !== 'true' ? { server } : false,
+        allowedHosts: true,
+        hmr: !hmrDisabled,
+        ws: { server },
       },
       appType: 'spa',
     });
