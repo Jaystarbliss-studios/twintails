@@ -76,7 +76,7 @@ test('mapAniListMediaToAnime produces honest unavailable episode streams and pre
   assert.equal(mapped.linkedMangaSlug, 'anilist-30011');
   assert.equal(mapped.episodeCount, 220);
   assert.equal(mapped.isHD, false);
-  assert.equal(mapped.seasons[0].episodes.length, 24);
+  assert.equal(mapped.seasons[0].episodes.length, 220);
   for (const ep of mapped.seasons[0].episodes) {
     assert.equal(ep.sources.sourceType, 'unavailable');
     assert.equal(ep.sources.url1080p, '');

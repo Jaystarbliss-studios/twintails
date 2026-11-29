@@ -140,7 +140,7 @@ export function SearchOverlay({ open, onClose, onNavigate }: SearchOverlayProps)
     <div
       role="dialog"
       aria-modal="true"
-      aria-label="Search Origin X anime catalog"
+      aria-label="Search TwinTails anime catalog"
       className="fixed inset-0 z-[60] bg-[#07070B]/92 backdrop-blur-md overflow-y-auto"
     >
       <div className="max-w-5xl mx-auto px-4 sm:px-8 py-6 sm:py-10 space-y-8">

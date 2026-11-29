@@ -8,6 +8,7 @@ import {
   Loader2,
   Maximize2,
   Minimize2,
+  RefreshCw,
   RotateCcw,
   Settings,
   ZoomIn,
@@ -17,6 +18,7 @@ import { useManga } from '../context/MangaContext';
 import { READER_SHORTCUT_EVENT } from '../hooks/useKeyboardShortcuts';
 import type {
   MangaChapter,
+  MangaPage,
   ReaderFitMode,
   ReaderMode,
   ReaderTheme,
@@ -39,6 +41,7 @@ export function MangaReaderPage({ mangaSlug, chapterId, onNavigate }: MangaReade
   const {
     getMangaBySlug,
     fetchOrGetMangaBySlug,
+    loadLiveChapters,
     getChapterById,
     readerSettings,
     updateReaderSettings,
@@ -47,14 +50,36 @@ export function MangaReaderPage({ mangaSlug, chapterId, onNavigate }: MangaReade
   } = useManga();
 
   const manga = getMangaBySlug(mangaSlug);
-  const chapter = manga ? getChapterById(manga, chapterId) : undefined;
+  const parsedFallbackChapterNum = useMemo(() => {
+    const m = chapterId.match(/(?:^|[-_])ch[-_]?(\d+(?:\.\d+)?)$/i);
+    return m ? Number(m[1]) : undefined;
+  }, [chapterId]);
+
+  const matchedChapter = useMemo(() => {
+    if (!manga) return undefined;
+    const exact = getChapterById(manga, chapterId);
+    if (exact) return exact;
+    if (parsedFallbackChapterNum !== undefined && Number.isFinite(parsedFallbackChapterNum)) {
+      return manga.chapters.find(
+        (c) => Math.abs(c.chapterNumber - parsedFallbackChapterNum) < 0.001
+      );
+    }
+    return undefined;
+  }, [manga, chapterId, getChapterById, parsedFallbackChapterNum]);
 
   const [loadingExternal, setLoadingExternal] = useState(false);
+  const [livePages, setLivePages] = useState<MangaPage[]>([]);
+  const [loadingPages, setLoadingPages] = useState(true);
+  const [pagesError, setPagesError] = useState<string | null>(null);
+  const [reloadNonce, setReloadNonce] = useState(0);
+  const [failedProviders, setFailedProviders] = useState<string[]>([]);
+  const [activeProvider, setActiveProvider] = useState<string | null>(null);
   const [currentPage, setCurrentPage] = useState(1);
   const [controlsVisible, setControlsVisible] = useState(true);
   const [showSettingsMenu, setShowSettingsMenu] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
 
+  // Load manga metadata if accessed directly via URL
   useEffect(() => {
     if (manga) {
       setLoadingExternal(false);
@@ -70,6 +95,132 @@ export function MangaReaderPage({ mangaSlug, chapterId, onNavigate }: MangaReade
     };
   }, [mangaSlug, manga, fetchOrGetMangaBySlug]);
 
+  // Silently hydrate full chapter list so Prev/Next and chapter dropdown are always populated
+  useEffect(() => {
+    if (!manga) return;
+    void loadLiveChapters(manga);
+  }, [manga?.id, manga?.title, loadLiveChapters]);
+
+  // Fallback synthetic chapter metadata while live chapters hydrate or on deep-link reload
+  const chapter: MangaChapter | undefined = useMemo(() => {
+    if (matchedChapter) return matchedChapter;
+    if (!manga) return undefined;
+    if (chapterId.startsWith('live-') || parsedFallbackChapterNum !== undefined) {
+      const chNum = parsedFallbackChapterNum ?? 1;
+      return {
+        id: chapterId,
+        mangaId: manga.id,
+        chapterNumber: chNum,
+        title: `Chapter ${chNum}`,
+        releaseDate: '',
+        pageCount: livePages.length,
+        sourceType: 'pages',
+        licenseNote: '',
+        isPublished: true,
+        pages: livePages,
+      };
+    }
+    return undefined;
+  }, [matchedChapter, manga, chapterId, parsedFallbackChapterNum, livePages]);
+
+  const hasCustomAdminPages = useMemo(() => {
+    if (!matchedChapter?.pages?.length) return false;
+    return matchedChapter.pages.every(
+      (p) => p.imageUrl && !p.imageUrl.includes('/api/manga-sample-page')
+    );
+  }, [matchedChapter]);
+
+  // Reset provider failover state when navigating to a new chapter
+  useEffect(() => {
+    setFailedProviders([]);
+    setActiveProvider(null);
+    setPagesError(null);
+  }, [mangaSlug, chapterId]);
+
+  // Fetch real high-resolution manga pages silently in the background
+  useEffect(() => {
+    if (!manga) return;
+
+    if (hasCustomAdminPages && matchedChapter) {
+      setLivePages(matchedChapter.pages);
+      setLoadingPages(false);
+      setPagesError(null);
+      return;
+    }
+
+    const controller = new AbortController();
+    setLoadingPages(true);
+    setPagesError(null);
+
+    const activeChapterId = matchedChapter?.id || chapterId;
+    const activeChapterNumber = matchedChapter?.chapterNumber ?? parsedFallbackChapterNum;
+
+    const params = new URLSearchParams({
+      chapterId: activeChapterId,
+      title: manga.title,
+    });
+    if (manga.alternativeTitle) params.set('altTitle', manga.alternativeTitle);
+    if (activeChapterNumber !== undefined) {
+      params.set('chapterNumber', String(activeChapterNumber));
+    }
+    if (failedProviders.length > 0) {
+      params.set('exclude', failedProviders.join(','));
+    }
+
+    fetch(`/api/manga/pages?${params.toString()}`, { signal: controller.signal })
+      .then(async (res) => {
+        const json = (await res.json()) as {
+          providerUsed?: string;
+          pages?: Array<{ pageNumber: number; imageUrl: string }>;
+          error?: string;
+        };
+        if (!res.ok || !json.pages || json.pages.length === 0) {
+          throw new Error('Unable to load chapter pages right now.');
+        }
+        return json;
+      })
+      .then((json) => {
+        if (controller.signal.aborted) return;
+        const mapped: MangaPage[] = (json.pages || []).map((p) => ({
+          id: `${activeChapterId}-p-${p.pageNumber}`,
+          mangaId: manga.id,
+          chapterId: activeChapterId,
+          pageNumber: p.pageNumber,
+          imageUrl: p.imageUrl,
+        }));
+        setActiveProvider(json.providerUsed || null);
+        setLivePages(mapped);
+        setLoadingPages(false);
+      })
+      .catch(() => {
+        if (controller.signal.aborted) return;
+        setLivePages([]);
+        setLoadingPages(false);
+        setPagesError('Unable to load this chapter right now. Please try again.');
+      });
+
+    return () => {
+      controller.abort();
+    };
+  }, [
+    manga?.id,
+    manga?.title,
+    manga?.alternativeTitle,
+    chapterId,
+    matchedChapter?.id,
+    matchedChapter?.chapterNumber,
+    parsedFallbackChapterNum,
+    hasCustomAdminPages,
+    failedProviders,
+    reloadNonce,
+  ]);
+
+  const triggerSilentPageFailover = useCallback(() => {
+    if (activeProvider && !failedProviders.includes(activeProvider)) {
+      setFailedProviders((prev) => [...prev, activeProvider]);
+    }
+  }, [activeProvider, failedProviders]);
+
   const containerRef = useRef<HTMLDivElement>(null);
 
   const sortedChapters = useMemo(() => {
@@ -78,16 +229,30 @@ export function MangaReaderPage({ mangaSlug, chapterId, onNavigate }: MangaReade
 
   const { previous: prevChapter, next: nextChapter } = useMemo(() => {
     if (!manga) return { previous: null, next: null };
-    return findAdjacentChapters(manga.chapters, chapterId);
-  }, [manga, chapterId]);
+    return findAdjacentChapters(manga.chapters, matchedChapter?.id || chapterId);
+  }, [manga, matchedChapter?.id, chapterId]);
 
-  const pages = chapter?.pages || [];
+  const pages = hasCustomAdminPages && matchedChapter ? matchedChapter.pages : livePages;
   const totalPages = pages.length;
+
+  // Preload upcoming 2 pages so page turns feel instantaneous
+  useEffect(() => {
+    if (pages.length === 0) return;
+    const preloadIndices = [currentPage, currentPage + 1];
+    for (const idx of preloadIndices) {
+      const nextP = pages[idx];
+      if (nextP?.imageUrl) {
+        const img = new Image();
+        img.referrerPolicy = 'no-referrer';
+        img.src = nextP.imageUrl;
+      }
+    }
+  }, [currentPage, pages]);
 
   // Restore previous page if already reading this chapter
   const lastRestoredChapterRef = useRef<string | null>(null);
   useEffect(() => {
-    if (!manga) return;
+    if (!manga || totalPages === 0) return;
     const chapterKey = `${manga.id}__${chapterId}`;
     if (lastRestoredChapterRef.current === chapterKey) return;
     lastRestoredChapterRef.current = chapterKey;
@@ -526,27 +691,48 @@ export function MangaReaderPage({ mangaSlug, chapterId, onNavigate }: MangaReade
         onClick={() => setControlsVisible((prev) => !prev)}
         className="flex-1 flex flex-col items-center justify-center p-2 sm:p-6 pt-16 pb-20 min-h-screen cursor-pointer overflow-auto"
       >
-        {totalPages === 0 ? (
-          <div className="text-center p-10 max-w-md space-y-3">
+        {loadingPages ? (
+          <div className="flex flex-col items-center justify-center py-24 space-y-3">
+            <Loader2 className="w-9 h-9 text-madder-500 animate-spin" />
+            <p className="text-xs font-mono text-slate-400">Loading chapter pages...</p>
+          </div>
+        ) : pagesError || totalPages === 0 ? (
+          <div className="text-center p-10 max-w-md space-y-4">
             <BookOpen className="w-12 h-12 text-slate-500 mx-auto" />
-            <h2 className="text-lg font-bold text-white">No pages found in this chapter</h2>
+            <h2 className="text-lg font-bold text-white">Chapter Unavailable</h2>
             <p className="text-xs text-slate-400">
-              This chapter may be awaiting serialization delivery or is hosted externally.
+              {pagesError || 'Pages for this chapter could not be loaded right now.'}
             </p>
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                setFailedProviders([]);
+                setReloadNonce((n) => n + 1);
+              }}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-madder-600 hover:bg-madder-500 text-xs font-semibold text-white transition-colors cursor-pointer"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span>Retry</span>
+            </button>
           </div>
         ) : readerSettings.mode === 'vertical' ? (
           /* Vertical Webtoon-style strip */
           <div
-            className="flex flex-col items-center gap-4 w-full transition-all duration-150"
-            style={{ maxWidth: `${Math.round(768 * zoomValue)}px` }}
+            className="flex flex-col items-center gap-1.5 w-full transition-all duration-150"
+            style={{ maxWidth: `${Math.round(820 * zoomValue)}px` }}
           >
-            {pages.map((p) => (
-              <div key={p.id} className="relative w-full rounded shadow-xl overflow-hidden bg-black/40">
+            {pages.map((p, idx) => (
+              <div key={p.id} className="relative w-full overflow-hidden bg-black/30">
                 <img
                   src={p.imageUrl}
                   alt={p.caption || `Page ${p.pageNumber}`}
+                  referrerPolicy="no-referrer"
                   className="w-full h-auto block"
-                  loading="lazy"
+                  loading={idx < 3 ? 'eager' : 'lazy'}
+                  onError={() => {
+                    if (idx === 0) triggerSilentPageFailover();
+                  }}
                 />
               </div>
             ))}
@@ -563,7 +749,7 @@ export function MangaReaderPage({ mangaSlug, chapterId, onNavigate }: MangaReade
                 : undefined
             }
           >
-            {visiblePages.map((p) => (
+            {visiblePages.map((p, idx) => (
               <div
                 key={p.id}
                 className="relative rounded-lg overflow-hidden shadow-2xl bg-black/40 border border-white/5"
@@ -577,12 +763,16 @@ export function MangaReaderPage({ mangaSlug, chapterId, onNavigate }: MangaReade
                 <img
                   src={p.imageUrl}
                   alt={p.caption || `Page ${p.pageNumber}`}
+                  referrerPolicy="no-referrer"
                   className="w-full h-auto object-contain block mx-auto"
                   style={{
                     maxHeight:
                       readerSettings.fitMode === 'height' && zoomValue === 1
                         ? 'calc(100vh - 120px)'
                         : 'none',
+                  }}
+                  onError={() => {
+                    if (idx === 0) triggerSilentPageFailover();
                   }}
                 />
               </div>

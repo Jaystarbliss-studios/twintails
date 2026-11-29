@@ -4,6 +4,7 @@ import { formatFirebaseAuthError, useAuth } from '../context/AuthContext';
 import { useLibrary } from '../context/LibraryContext';
 import { ASSETS } from '../data/animeCatalog';
 import { validateAuthCredentials } from '../utils/catalogLogic';
+import { BrandLogo } from '../components/BrandLogo';
 
 interface AuthPageProps {
   mode: 'login' | 'register' | 'reset';
@@ -41,11 +42,11 @@ export function AuthPage({ mode, onNavigate }: AuthPageProps) {
     try {
       if (mode === 'login') {
         await loginWithEmail(email, password);
-        notify('success', 'Welcome back to Origin X.');
+        notify('success', 'Welcome back to TwinTails.');
         onNavigate('/');
       } else if (mode === 'register') {
         await registerWithEmail(email, password, displayName);
-        notify('success', 'Account created! Welcome to Origin X.');
+        notify('success', 'Account created! Welcome to TwinTails.');
         onNavigate('/');
       } else {
         await resetPassword(email);
@@ -77,9 +78,9 @@ export function AuthPage({ mode, onNavigate }: AuthPageProps) {
 
   const heading =
     mode === 'login'
-      ? 'Sign in to Origin X'
+      ? 'Sign in to TwinTails'
       : mode === 'register'
-      ? 'Create your Origin X account'
+      ? 'Create your TwinTails account'
       : 'Reset your password';
 
   const subtitle =
@@ -102,7 +103,11 @@ export function AuthPage({ mode, onNavigate }: AuthPageProps) {
       <div className="absolute inset-0 bg-gradient-to-t from-[#07070B] via-[#07070B]/85 to-[#07070B]/70" />
 
       <div className="relative z-10 max-w-md w-full space-y-6">
-        <div className="space-y-1.5">
+        <div className="space-y-2">
+          <div className="inline-flex items-center gap-2.5">
+            <BrandLogo size={34} />
+            <span className="font-display text-lg font-bold tracking-tight text-white">TwinTails</span>
+          </div>
           <h1 className="font-display text-2xl sm:text-3xl font-bold text-white">{heading}</h1>
           <p className="text-sm text-slate-400 leading-relaxed">{subtitle}</p>
         </div>
@@ -226,7 +231,7 @@ export function AuthPage({ mode, onNavigate }: AuthPageProps) {
         <div className="pt-2 border-t border-white/[0.08] text-xs text-slate-400">
           {mode === 'login' && (
             <>
-              New to Origin X?{' '}
+              New to TwinTails?{' '}
               <button
                 type="button"
                 onClick={() => onNavigate('/register')}

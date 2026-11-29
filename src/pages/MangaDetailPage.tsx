@@ -7,7 +7,6 @@ import {
   Calendar,
   Check,
   ChevronRight,
-  ExternalLink,
   Heart,
   Loader2,
   MessageSquare,
@@ -39,6 +38,8 @@ export function MangaDetailPage({ slug, onNavigate }: MangaDetailPageProps) {
   const {
     getMangaBySlug,
     fetchOrGetMangaBySlug,
+    loadLiveChapters,
+    isLoadingLiveChapters,
     getLibraryEntry,
     setLibraryStatus,
     removeFromLibrary,
@@ -76,9 +77,17 @@ export function MangaDetailPage({ slug, onNavigate }: MangaDetailPageProps) {
     }
   }, [manga?.linkedAnimeSlug, getAnimeBySlug, fetchOrGetAnimeBySlug]);
 
+  // Silently fetch full readable chapters in the background
+  useEffect(() => {
+    if (!manga) return;
+    void loadLiveChapters(manga);
+  }, [manga?.id, manga?.title, loadLiveChapters]);
+
+  const loadingChapters = manga ? isLoadingLiveChapters(manga.id) : false;
+
   const [coverSrc, setCoverSrc] = useState(manga?.coverImage || '');
   const [bannerSrc, setBannerSrc] = useState(manga?.bannerImage || '');
-  const [chapterOrder, setChapterOrder] = useState<'desc' | 'asc'>('desc');
+  const [chapterOrder, setChapterOrder] = useState<'desc' | 'asc'>('asc');
   const [chapterQuery, setChapterQuery] = useState('');
   const [reviews, setReviews] = useState<MangaReview[]>([]);
   const [showReviewModal, setShowReviewModal] = useState(false);
@@ -167,22 +176,28 @@ export function MangaDetailPage({ slug, onNavigate }: MangaDetailPageProps) {
   }
 
   const handleStartOrContinueReading = () => {
-    if (progress?.chapterId) {
+    if (progress?.chapterId && manga.chapters.some((c) => c.id === progress.chapterId)) {
       onNavigate(`/read/${manga.slug}/${progress.chapterId}`);
-    } else {
-      const firstChapter = manga.chapters[0];
-      if (firstChapter) {
-        onNavigate(`/read/${manga.slug}/${firstChapter.id}`);
+      return;
+    }
+    if (progress?.chapterNumber) {
+      const matched = manga.chapters.find(
+        (c) => Math.abs(c.chapterNumber - progress.chapterNumber) < 0.001
+      );
+      if (matched) {
+        onNavigate(`/read/${manga.slug}/${matched.id}`);
+        return;
       }
+    }
+    const orderedAsc = sortChapters(manga.chapters, 'asc');
+    const firstChapter = orderedAsc[0];
+    if (firstChapter) {
+      onNavigate(`/read/${manga.slug}/${firstChapter.id}`);
     }
   };
 
   const handleChapterClick = (ch: MangaChapter) => {
-    if (ch.sourceType === 'pages') {
-      onNavigate(`/read/${manga.slug}/${ch.id}`);
-    } else if (ch.sourceType === 'external' && ch.externalUrl) {
-      window.open(ch.externalUrl, '_blank', 'noopener,noreferrer');
-    }
+    onNavigate(`/read/${manga.slug}/${ch.id}`);
   };
 
   const handleReviewSubmit = async (e: React.FormEvent) => {
@@ -431,7 +446,7 @@ export function MangaDetailPage({ slug, onNavigate }: MangaDetailPageProps) {
                     Anime Adaptation Available
                   </span>
                   <h3 className="text-lg sm:text-xl font-display font-bold text-white">
-                    Watch {linkedAnime.title} on Origin X
+                    Watch {linkedAnime.title} on TwinTails
                   </h3>
                   <p className="text-xs text-slate-300 font-mono">
                     Studio {linkedAnime.studio} · {linkedAnime.episodeCount} Episodes ·{' '}
@@ -461,121 +476,105 @@ export function MangaDetailPage({ slug, onNavigate }: MangaDetailPageProps) {
               <h2 className="text-xl sm:text-2xl font-display font-bold text-white flex items-center gap-2">
                 <BookOpen className="w-5 h-5 text-madder-400" />
                 <span>Chapters</span>
-                <span className="text-xs text-slate-400 font-mono font-normal">
-                  ({manga.chapters.length} available)
+                <span className="text-xs text-slate-400 font-mono font-normal tabular-nums">
+                  {loadingChapters ? 'Loading...' : `(${manga.chapters.length} available)`}
                 </span>
               </h2>
             </div>
 
-            <div className="flex items-center gap-4">
+            <div className="flex flex-wrap items-center gap-3">
               {/* Chapter search */}
-              <div className="relative">
-                <Search className="absolute left-0 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-slate-400 pointer-events-none" />
+              <div className="relative flex-1 sm:flex-none sm:w-56">
+                <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-slate-400 pointer-events-none" />
                 <input
                   type="text"
                   value={chapterQuery}
                   onChange={(e) => setChapterQuery(e.target.value)}
-                  placeholder="Find chapter..."
-                  className="pl-5 pr-2 py-1 rounded-none bg-transparent border-0 text-xs text-white placeholder-slate-400 focus:outline-none w-32 sm:w-44"
+                  placeholder="Search chapter # or title..."
+                  aria-label="Search manga chapters"
+                  className="w-full pl-9 pr-3 py-1.5 rounded-lg bg-[#11121B] border border-white/10 focus:border-madder-500/70 focus:outline-none text-xs text-white placeholder-slate-500"
                 />
               </div>
 
               {/* Sort Order Toggle */}
               <button
                 type="button"
-                onClick={() => setChapterOrder((prev) => (prev === 'desc' ? 'asc' : 'desc'))}
-                className="inline-flex items-center gap-1 p-0 bg-transparent border-0 text-xs font-semibold text-slate-200 hover:text-madder-400 transition-colors cursor-pointer"
+                onClick={() => setChapterOrder((prev) => (prev === 'asc' ? 'desc' : 'asc'))}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#11121B] border border-white/10 hover:border-madder-500/60 text-xs font-semibold text-slate-200 hover:text-white transition-colors cursor-pointer"
               >
-                <ArrowUpDown className="w-3.5 h-3.5 text-slate-400" />
-                <span>{chapterOrder === 'desc' ? 'Newest' : 'Oldest'}</span>
+                <ArrowUpDown className="w-3.5 h-3.5 text-madder-400" />
+                <span>{chapterOrder === 'asc' ? 'Lowest → Highest' : 'Highest → Lowest'}</span>
               </button>
             </div>
           </div>
 
           {/* Chapter Items List */}
-          <div className="divide-y divide-white/[0.06]">
-            {filteredChapters.map((ch) => {
-              const isRead = completedChapterSet.has(ch.id);
-              const isCurrent = progress?.chapterId === ch.id;
+          {loadingChapters && manga.chapters.length === 0 ? (
+            <div className="py-12 flex flex-col items-center justify-center gap-3 text-slate-400">
+              <Loader2 className="w-6 h-6 text-madder-400 animate-spin" />
+              <span className="text-xs font-mono">Loading chapters...</span>
+            </div>
+          ) : (
+            <div className="divide-y divide-white/[0.06] max-h-[680px] overflow-y-auto pr-1">
+              {filteredChapters.map((ch) => {
+                const isRead = completedChapterSet.has(ch.id);
+                const isCurrent = progress?.chapterId === ch.id;
 
-              return (
-                <div
-                  key={ch.id}
-                  onClick={() => handleChapterClick(ch)}
-                  className="group flex items-center justify-between py-3 transition-colors cursor-pointer"
-                >
-                  <div className="flex items-center gap-3.5 min-w-0">
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        markChapterRead(manga.id, ch.id);
-                      }}
-                      title={isRead ? 'Completed' : 'Mark as read'}
-                      aria-label={isRead ? `Chapter ${ch.chapterNumber} completed` : `Mark Chapter ${ch.chapterNumber} as read`}
-                      className={`p-0 bg-transparent border-0 flex items-center justify-center shrink-0 transition-colors cursor-pointer ${
-                        isRead
-                          ? 'text-madder-400'
-                          : 'text-slate-500 hover:text-white'
-                      }`}
-                    >
-                      <Check className="w-4 h-4" />
-                    </button>
+                return (
+                  <div
+                    key={ch.id}
+                    onClick={() => handleChapterClick(ch)}
+                    className="group flex items-center justify-between py-3 transition-colors cursor-pointer"
+                  >
+                    <div className="flex items-center gap-3.5 min-w-0">
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          markChapterRead(manga.id, ch.id);
+                        }}
+                        title={isRead ? 'Completed' : 'Mark as read'}
+                        aria-label={isRead ? `Chapter ${ch.chapterNumber} completed` : `Mark Chapter ${ch.chapterNumber} as read`}
+                        className={`p-0 bg-transparent border-0 flex items-center justify-center shrink-0 transition-colors cursor-pointer ${
+                          isRead
+                            ? 'text-madder-400'
+                            : 'text-slate-500 hover:text-white'
+                        }`}
+                      >
+                        <Check className="w-4 h-4" />
+                      </button>
 
-                    <div className="min-w-0">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className={`font-mono font-bold text-sm ${isCurrent ? 'text-madder-300' : 'text-white'}`}>
-                          Ch. {ch.chapterNumber}
-                        </span>
-                        {ch.volume && (
-                          <span className="text-[11px] font-mono text-slate-400">
-                            Vol. {ch.volume}
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className={`font-mono font-bold text-sm tabular-nums ${isCurrent ? 'text-madder-300' : 'text-white'}`}>
+                            Ch. {ch.chapterNumber}
                           </span>
-                        )}
-                        {ch.sourceType === 'pages' && (
-                          <span className="text-[10px] font-mono font-semibold text-madder-400">
-                            {ch.pageCount} Spreads
-                          </span>
-                        )}
-                        {ch.sourceType === 'external' && (
-                          <span className="text-[10px] font-mono font-semibold text-sky-300">
-                            {ch.externalProvider || 'Licensed Simulpub'}
-                          </span>
-                        )}
-                        {ch.sourceType === 'unavailable' && (
-                          <span className="text-[10px] font-mono font-semibold text-amber-300">
-                            Rights Pending
-                          </span>
-                        )}
+                          {ch.volume && (
+                            <span className="text-[11px] font-mono text-slate-400 tabular-nums">
+                              Vol. {ch.volume}
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-xs text-slate-300 truncate mt-0.5">{ch.title}</p>
                       </div>
-                      <p className="text-xs text-slate-300 truncate mt-0.5">{ch.title}</p>
                     </div>
-                  </div>
 
-                  <div className="flex items-center gap-3 shrink-0 ml-3">
-                    <span className="hidden sm:inline-flex items-center gap-1 text-xs text-slate-500 font-mono">
-                      <Calendar className="w-3 h-3" />
-                      {ch.releaseDate}
-                    </span>
+                    <div className="flex items-center gap-3 shrink-0 ml-3">
+                      <span className="hidden sm:inline-flex items-center gap-1 text-xs text-slate-500 font-mono tabular-nums">
+                        <Calendar className="w-3 h-3" />
+                        {ch.releaseDate}
+                      </span>
 
-                    {ch.sourceType === 'pages' ? (
                       <span className="text-xs font-semibold text-madder-400 group-hover:text-madder-300 transition-colors flex items-center gap-1">
                         <span>Read</span>
                         <ChevronRight className="w-3.5 h-3.5" />
                       </span>
-                    ) : ch.sourceType === 'external' ? (
-                      <span className="text-xs font-semibold text-slate-200 group-hover:text-white transition-colors flex items-center gap-1">
-                        <span>External</span>
-                        <ExternalLink className="w-3.5 h-3.5" />
-                      </span>
-                    ) : (
-                      <span className="text-xs text-slate-500 italic">Simulpub wait</span>
-                    )}
+                    </div>
                   </div>
-                </div>
-              );
-            })}
-          </div>
+                );
+              })}
+            </div>
+          )}
         </section>
 
         {/* ========================================================= */}

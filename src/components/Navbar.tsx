@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Bell, LogIn, Menu, Search, Shield, User, X } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useLibrary } from '../context/LibraryContext';
+import { BrandLogo } from './BrandLogo';
 
 interface NavbarProps {
   currentPath: string;
@@ -77,19 +78,8 @@ export function Navbar({ currentPath, onNavigate, onOpenSearch }: NavbarProps) {
           }}
           className="inline-flex items-center gap-2 text-white whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-madder-500 rounded-md"
         >
-          <svg
-            width="28"
-            height="28"
-            viewBox="0 0 32 32"
-            fill="none"
-            aria-hidden="true"
-            className="shrink-0"
-          >
-            <rect width="32" height="32" rx="8" fill="#1A080C" />
-            <circle cx="16" cy="16" r="9.5" stroke="#A51C30" strokeWidth="2.5" />
-            <path d="M11.5 11.5L20.5 20.5M20.5 11.5L11.5 20.5" stroke="#E64D62" strokeWidth="2.6" strokeLinecap="round" />
-          </svg>
-          <span className="font-display text-lg sm:text-xl font-bold tracking-tight">Origin X</span>
+          <BrandLogo size={30} />
+          <span className="font-display text-lg sm:text-xl font-bold tracking-tight">TwinTails</span>
         </a>
 
         {/* Zone 2: Primary MovieBox-Inspired Navigation Links */}
@@ -243,7 +233,7 @@ export function Navbar({ currentPath, onNavigate, onOpenSearch }: NavbarProps) {
                 <div className="absolute right-0 mt-2 w-56 bg-[#07070B]/95 backdrop-blur-md shadow-2xl overflow-hidden z-50 py-1 divide-y divide-white/[0.06]">
                   <div className="px-4 py-2">
                     <p className="text-sm font-semibold text-white truncate">
-                      {profile?.displayName || 'Origin X Member'}
+                      {profile?.displayName || 'TwinTails Member'}
                     </p>
                     <p className="text-xs text-slate-400 truncate">{firebaseUser.email}</p>
                   </div>

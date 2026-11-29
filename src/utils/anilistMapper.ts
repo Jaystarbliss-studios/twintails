@@ -178,7 +178,7 @@ export function mapAniListMediaToAnime(media: AniListMediaResult): Anime {
       : animeType === 'Movie'
       ? 1
       : 12;
-  const displayedCount = animeType === 'Movie' ? 1 : Math.min(episodeTotal, 24);
+  const displayedCount = animeType === 'Movie' ? 1 : Math.min(episodeTotal, 2500);
   const durationSeconds = (media.duration && media.duration > 0 ? media.duration : 24) * 60;
   const id = `anilist-${media.id}`;
 

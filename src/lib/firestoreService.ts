@@ -51,7 +51,7 @@ function mapUserProfileDoc(data: Record<string, unknown>, fallbackUid: string): 
   return {
     uid: typeof data.uid === 'string' && data.uid ? data.uid : fallbackUid,
     displayName:
-      typeof data.displayName === 'string' && data.displayName ? data.displayName : 'Origin X Member',
+      typeof data.displayName === 'string' && data.displayName ? data.displayName : 'TwinTails Member',
     email: typeof data.email === 'string' ? data.email : '',
     photoURL: typeof data.photoURL === 'string' ? data.photoURL : '',
     bio: typeof data.bio === 'string' ? data.bio : '',
@@ -75,10 +75,10 @@ export function ensureUserProfile(user: User, fallbackName?: string): Promise<Us
 
     const emailLocalPart = user.email?.split('@')[0]?.trim();
     const displayName =
-      clampString(user.displayName || fallbackName || emailLocalPart || 'Origin X Member', 60) ||
-      'Origin X Member';
+      clampString(user.displayName || fallbackName || emailLocalPart || 'TwinTails Member', 60) ||
+      'TwinTails Member';
     const rawEmail = clampString(user.email || '', 160);
-    const email = rawEmail.length >= 3 ? rawEmail : clampString(`${user.uid}@originx.local`, 160);
+    const email = rawEmail.length >= 3 ? rawEmail : clampString(`${user.uid}@twintails.local`, 160);
     const photoURL = (user.photoURL || '').slice(0, 60000);
 
     try {
@@ -614,7 +614,7 @@ export function subscribeAnimeCatalogOverrides(
           synopsis: String(data.synopsis || ''),
           genres: Array.isArray(data.genres) ? data.genres.map(String) : ['Action'],
           releaseYear: Number(data.releaseYear) || 2026,
-          studio: String(data.studio || 'Origin X Studio'),
+          studio: String(data.studio || 'TwinTails Studio'),
           director: String(data.director || ''),
           communityRating: Number(data.communityRating) || 8.5,
           ratingCount: Number(data.ratingCount) || 100,

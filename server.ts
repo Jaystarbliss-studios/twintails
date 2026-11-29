@@ -3,6 +3,8 @@ import express from 'express';
 import http from 'http';
 import path from 'path';
 import fs from 'fs';
+import { Readable } from 'node:stream';
+import type { ReadableStream as NodeWebReadableStream } from 'node:stream/web';
 import { fileURLToPath } from 'url';
 import { WebSocketServer, WebSocket } from 'ws';
 import type {
@@ -24,6 +26,11 @@ import {
   resolveLicensedStreamQuery,
   searchAniListCatalog,
 } from './src/utils/serverApiLogic.ts';
+import { extractAnimeStream } from './src/utils/streamExtractor.ts';
+import { fetchAndProxyStream } from './src/utils/hlsProxyLogic.ts';
+import { extractMangaChapters, extractMangaPages } from './src/utils/mangaExtractor.ts';
+import { resolveAnimeSeasons } from './src/utils/animeSeasonsResolver.ts';
+import { streamEpisodeDownloadToResponse } from './src/utils/episodeDownloadServer.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -192,6 +199,128 @@ async function startServer() {
       audio: req.query.audio ? String(req.query.audio) : undefined,
     });
     res.status(result.status).json(result.body);
+  });
+
+  app.get('/api/stream', async (req, res) => {
+    const result = await extractAnimeStream({
+      title: req.query.title ? String(req.query.title) : undefined,
+      anilistId: req.query.anilistId ? String(req.query.anilistId) : undefined,
+      season: req.query.season ? String(req.query.season) : undefined,
+      episode: req.query.episode ? String(req.query.episode) : undefined,
+      provider: req.query.provider ? String(req.query.provider) : undefined,
+      exclude: req.query.exclude ? String(req.query.exclude) : undefined,
+      audio: req.query.audio ? String(req.query.audio) : undefined,
+    });
+    if (result.status === 200) {
+      res.setHeader('Cache-Control', 'public, max-age=180, stale-while-revalidate=300');
+    }
+    res.status(result.status).json(result.body);
+  });
+
+  app.get('/api/stream/download', async (req, res) => {
+    await streamEpisodeDownloadToResponse(req, res, {
+      title: req.query.title ? String(req.query.title) : undefined,
+      anilistId: req.query.anilistId ? String(req.query.anilistId) : undefined,
+      season: req.query.season ? String(req.query.season) : undefined,
+      episode: req.query.episode ? String(req.query.episode) : undefined,
+      audio: req.query.audio ? String(req.query.audio) : undefined,
+      quality: req.query.quality ? String(req.query.quality) : undefined,
+    });
+  });
+
+  app.get('/api/anime/seasons', async (req, res) => {
+    const result = await resolveAnimeSeasons({
+      title: req.query.title ? String(req.query.title) : undefined,
+      anilistId: req.query.anilistId ? String(req.query.anilistId) : undefined,
+    });
+    if (result.status === 200) {
+      res.setHeader('Cache-Control', 'public, max-age=1800, stale-while-revalidate=3600');
+    }
+    res.status(result.status).json(result.body);
+  });
+
+  app.get('/api/manga/chapters', async (req, res) => {
+    const result = await extractMangaChapters({
+      title: req.query.title ? String(req.query.title) : undefined,
+      altTitle: req.query.altTitle ? String(req.query.altTitle) : undefined,
+      exclude: req.query.exclude ? String(req.query.exclude) : undefined,
+    });
+    if (result.status === 200) {
+      res.setHeader('Cache-Control', 'public, max-age=600, stale-while-revalidate=1200');
+    }
+    res.status(result.status).json(result.body);
+  });
+
+  app.get('/api/manga/pages', async (req, res) => {
+    const result = await extractMangaPages({
+      chapterId: req.query.chapterId ? String(req.query.chapterId) : undefined,
+      title: req.query.title ? String(req.query.title) : undefined,
+      altTitle: req.query.altTitle ? String(req.query.altTitle) : undefined,
+      chapterNumber: req.query.chapterNumber ? String(req.query.chapterNumber) : undefined,
+      exclude: req.query.exclude ? String(req.query.exclude) : undefined,
+    });
+    if (result.status === 200) {
+      res.setHeader('Cache-Control', 'public, max-age=900, stale-while-revalidate=1800');
+    }
+    res.status(result.status).json(result.body);
+  });
+
+  app.options('/api/proxy', (_req, res) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Range, Content-Type, Accept');
+    res.status(204).end();
+  });
+
+  app.get('/api/proxy', async (req, res) => {
+    const kindParam = req.query.kind ? String(req.query.kind) : '';
+    const result = await fetchAndProxyStream({
+      url: req.query.url ? String(req.query.url) : undefined,
+      referer: req.query.referer ? String(req.query.referer) : undefined,
+      userAgent: req.headers['user-agent'] ? String(req.headers['user-agent']) : undefined,
+      rangeHeader: req.headers.range ? String(req.headers.range) : undefined,
+      kind: kindParam === 'image' ? 'image' : 'stream',
+    });
+
+    for (const [key, val] of Object.entries(result.headers)) {
+      res.setHeader(key, val);
+    }
+
+    if (result.errorBody) {
+      res.status(result.status).json(result.errorBody);
+      return;
+    }
+
+    if (typeof result.manifestBody === 'string') {
+      res.status(result.status).send(result.manifestBody);
+      return;
+    }
+
+    if (result.binaryBody) {
+      res.status(result.status).send(Buffer.from(result.binaryBody));
+      return;
+    }
+
+    if (result.upstreamResponse?.body) {
+      res.status(result.status);
+      const nodeStream = Readable.fromWeb(
+        result.upstreamResponse.body as unknown as NodeWebReadableStream
+      );
+      req.on('close', () => {
+        nodeStream.destroy();
+      });
+      nodeStream.on('error', () => {
+        if (!res.headersSent) {
+          res.status(502).end();
+        } else {
+          res.end();
+        }
+      });
+      nodeStream.pipe(res);
+      return;
+    }
+
+    res.status(502).json({ error: 'Empty response from upstream media host.' });
   });
 
   app.get('/api/anilist/search', async (req, res) => {
@@ -552,11 +681,11 @@ async function startServer() {
 
   const port = Number(process.env.PORT) || 3000;
   server.listen(port, '0.0.0.0', () => {
-    console.log(`Anixtwo server listening on http://localhost:${port}`);
+    console.log(`TwinTails server listening on http://localhost:${port}`);
   });
 }
 
 startServer().catch((err) => {
-  console.error('Failed to start Anixtwo server:', err);
+  console.error('Failed to start TwinTails server:', err);
   process.exit(1);
 });

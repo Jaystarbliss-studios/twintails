@@ -1,9 +1,8 @@
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ALL_GENRES,
   ANIME_CATALOGUE,
   HERO_FEATURED_IDS,
-  getEpisodeById as getEpisodeFromAnime,
 } from '../data/animeCatalog';
 import { useAuth } from './AuthContext';
 import {
@@ -35,6 +34,12 @@ import {
 } from '../utils/anilistMapper';
 import { fetchAniListJson } from '../utils/anilistClientCache';
 import { mergeCatalogWithOverrides } from '../utils/catalogLogic';
+import type { AnimeSeasonsResponse, ResolvedSeasonInfo } from '../utils/animeSeasonsResolver';
+import {
+  findEpisodeByIdWithFallback,
+  mergeAnimeWithLiveSeasons,
+  normalizeAnimeContiguousSeasons,
+} from '../utils/seasonMergeLogic';
 
 export interface ToastMessage {
   id: string;
@@ -54,6 +59,8 @@ interface LibraryContextValue {
   getAnimeBySlug: (slug: string) => Anime | undefined;
   cacheExternalAnime: (items: Anime | Anime[]) => void;
   fetchOrGetAnimeBySlug: (slug: string) => Promise<Anime | undefined>;
+  loadLiveSeasons: (anime: Anime) => Promise<void>;
+  isLoadingLiveSeasons: (animeId: string) => boolean;
   getEpisodeById: (anime: Anime, episodeId: string) => Episode | undefined;
   watchlist: WatchlistEntry[];
   customCollections: string[];
@@ -113,6 +120,9 @@ const LibraryContext = createContext<LibraryContextValue | null>(null);
 export function LibraryProvider({ children }: { children: React.ReactNode }) {
   const { firebaseUser } = useAuth();
   const [catalogOverrides, setCatalogOverrides] = useState<Anime[]>([]);
+  const [liveSeasonsMap, setLiveSeasonsMap] = useState<Record<string, ResolvedSeasonInfo[]>>({});
+  const [loadingSeasonsIds, setLoadingSeasonsIds] = useState<Record<string, boolean>>({});
+  const fetchedSeasonsRef = useRef<Set<string>>(new Set());
   const [managedGenres, setManagedGenres] = useState<string[] | null>(null);
   const [watchlist, setWatchlist] = useState<WatchlistEntry[]>([]);
   const [watchHistory, setWatchHistory] = useState<WatchHistoryEntry[]>(() => {
@@ -261,16 +271,60 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
     };
   }, [firebaseUser]);
 
+  const enrichAnimeSeasons = useCallback(
+    (anime: Anime): Anime => {
+      const live = liveSeasonsMap[anime.id];
+      if (live && live.length > 0) {
+        return mergeAnimeWithLiveSeasons(anime, live);
+      }
+      return normalizeAnimeContiguousSeasons(anime);
+    },
+    [liveSeasonsMap]
+  );
+
   const catalog = useMemo(
-    () => mergeCatalogWithOverrides(ANIME_CATALOGUE, catalogOverrides),
-    [catalogOverrides]
+    () => mergeCatalogWithOverrides(ANIME_CATALOGUE, catalogOverrides).map(enrichAnimeSeasons),
+    [catalogOverrides, enrichAnimeSeasons]
   );
 
   const allKnownAnime = useMemo(() => {
     const existingIds = new Set(catalog.map((a) => a.id));
-    const extras = Object.values(cachedExternalAnime).filter((a) => !existingIds.has(a.id));
+    const extras = Object.values(cachedExternalAnime)
+      .filter((a) => !existingIds.has(a.id))
+      .map(enrichAnimeSeasons);
     return [...catalog, ...extras];
-  }, [catalog, cachedExternalAnime]);
+  }, [catalog, cachedExternalAnime, enrichAnimeSeasons]);
+
+  const loadLiveSeasons = useCallback(async (anime: Anime): Promise<void> => {
+    if (!anime?.id) return;
+    if (fetchedSeasonsRef.current.has(anime.id)) return;
+    fetchedSeasonsRef.current.add(anime.id);
+
+    setLoadingSeasonsIds((prev) => ({ ...prev, [anime.id]: true }));
+    try {
+      const params = new URLSearchParams();
+      if (anime.anilistId) params.set('anilistId', String(anime.anilistId));
+      if (anime.title) params.set('title', anime.title);
+      const res = await fetch(`/api/anime/seasons?${params.toString()}`);
+      if (!res.ok) return;
+      const data = (await res.json()) as AnimeSeasonsResponse;
+      if (Array.isArray(data.seasons) && data.seasons.length > 0) {
+        setLiveSeasonsMap((prev) => ({
+          ...prev,
+          [anime.id]: data.seasons,
+        }));
+      }
+    } catch {
+      // keep normalized fallback seasons
+    } finally {
+      setLoadingSeasonsIds((prev) => ({ ...prev, [anime.id]: false }));
+    }
+  }, []);
+
+  const isLoadingLiveSeasons = useCallback(
+    (animeId: string) => Boolean(loadingSeasonsIds[animeId]),
+    [loadingSeasonsIds]
+  );
 
   const cacheExternalAnime = useCallback((items: Anime | Anime[]) => {
     const list = Array.isArray(items) ? items : [items];
@@ -335,20 +389,22 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
   const getAnimeBySlug = useCallback(
     (slug: string) => {
       const anilistId = parseAniListRouteId(slug);
-      return (
-        catalog.find(
-          (a) =>
-            a.slug === slug ||
-            a.id === slug ||
-            (anilistId !== null && a.anilistId === anilistId)
-        ) ||
+      const fromCatalog = catalog.find(
+        (a) =>
+          a.slug === slug ||
+          a.id === slug ||
+          (anilistId !== null && a.anilistId === anilistId)
+      );
+      if (fromCatalog) return fromCatalog;
+
+      const fromExternal =
         cachedExternalAnime[slug] ||
         Object.values(cachedExternalAnime).find(
           (a) => a.slug === slug || (anilistId !== null && a.anilistId === anilistId)
-        )
-      );
+        );
+      return fromExternal ? enrichAnimeSeasons(fromExternal) : undefined;
     },
-    [catalog, cachedExternalAnime]
+    [catalog, cachedExternalAnime, enrichAnimeSeasons]
   );
 
   const fetchOrGetAnimeBySlug = useCallback(
@@ -375,7 +431,7 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
   );
 
   const getEpisodeById = useCallback(
-    (anime: Anime, episodeId: string) => getEpisodeFromAnime(anime, episodeId),
+    (anime: Anime, episodeId: string) => findEpisodeByIdWithFallback(anime, episodeId),
     []
   );
 
@@ -562,6 +618,8 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
         getAnimeBySlug,
         cacheExternalAnime,
         fetchOrGetAnimeBySlug,
+        loadLiveSeasons,
+        isLoadingLiveSeasons,
         getEpisodeById,
         watchlist,
         customCollections,

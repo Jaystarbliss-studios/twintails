@@ -58,6 +58,9 @@ export interface Episode {
 export interface Season {
   seasonNumber: number;
   title: string;
+  anilistId?: number;
+  streamTitle?: string;
+  releaseYear?: number;
   episodes: Episode[];
 }
 

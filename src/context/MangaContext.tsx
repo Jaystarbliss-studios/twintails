@@ -69,6 +69,8 @@ interface MangaContextValue {
   getMangaById: (id: string) => Manga | undefined;
   cacheExternalManga: (items: Manga | Manga[]) => void;
   fetchOrGetMangaBySlug: (slug: string) => Promise<Manga | undefined>;
+  loadLiveChapters: (manga: Manga) => Promise<MangaChapter[]>;
+  isLoadingLiveChapters: (mangaId: string) => boolean;
   getChapterById: (manga: Manga, chapterId: string) => MangaChapter | undefined;
   mangaLibrary: MangaLibraryEntry[];
   readingProgress: MangaReadingProgress[];
@@ -119,6 +121,9 @@ export function MangaProvider({ children }: { children: React.ReactNode }) {
   const [mangaOverrides, setMangaOverrides] = useState<Manga[]>([]);
   const [adminChapters, setAdminChapters] = useState<MangaChapter[]>([]);
   const [adminPages, setAdminPages] = useState<MangaPage[]>([]);
+  const [liveChaptersByManga, setLiveChaptersByManga] = useState<Record<string, MangaChapter[]>>({});
+  const [loadingLiveChaptersMap, setLoadingLiveChaptersMap] = useState<Record<string, boolean>>({});
+  const liveFetchInFlightRef = useRef<Record<string, Promise<MangaChapter[]>>>({});
   const [cachedExternalManga, setCachedExternalManga] = useState<Record<string, Manga>>(() => {
     try {
       const raw = localStorage.getItem(CACHED_ANILIST_MANGA_KEY);
@@ -308,17 +313,42 @@ export function MangaProvider({ children }: { children: React.ReactNode }) {
     }
   }, [readingHistory, firebaseUser?.uid]);
 
-  // Merged Manga Catalog
+  // Merged Manga Catalog (with silently loaded live chapters taking priority over placeholder sample spreads)
   const mangaCatalog = useMemo(() => {
     const mergedOverrides = mergeMangaCatalogWithOverrides(MANGA_CATALOGUE, mangaOverrides);
-    return mergeMangaChaptersAndPages(mergedOverrides, adminChapters, adminPages);
-  }, [mangaOverrides, adminChapters, adminPages]);
+    const withAdmin = mergeMangaChaptersAndPages(mergedOverrides, adminChapters, adminPages);
+    return withAdmin.map((m) => {
+      const live = liveChaptersByManga[m.id];
+      if (!live || live.length === 0) return m;
+      const latest = live[live.length - 1];
+      return {
+        ...m,
+        chapters: live,
+        totalChapters: Math.max(m.totalChapters, live.length),
+        latestChapterNumber: latest ? latest.chapterNumber : m.latestChapterNumber,
+        latestChapterTitle: latest ? latest.title : m.latestChapterTitle,
+      };
+    });
+  }, [mangaOverrides, adminChapters, adminPages, liveChaptersByManga]);
 
   const allKnownManga = useMemo(() => {
     const existingIds = new Set(mangaCatalog.map((m) => m.id));
-    const extras = Object.values(cachedExternalManga).filter((m) => !existingIds.has(m.id));
+    const extras = Object.values(cachedExternalManga)
+      .filter((m) => !existingIds.has(m.id))
+      .map((m) => {
+        const live = liveChaptersByManga[m.id];
+        if (!live || live.length === 0) return m;
+        const latest = live[live.length - 1];
+        return {
+          ...m,
+          chapters: live,
+          totalChapters: Math.max(m.totalChapters, live.length),
+          latestChapterNumber: latest ? latest.chapterNumber : m.latestChapterNumber,
+          latestChapterTitle: latest ? latest.title : m.latestChapterTitle,
+        };
+      });
     return [...mangaCatalog, ...extras];
-  }, [mangaCatalog, cachedExternalManga]);
+  }, [mangaCatalog, cachedExternalManga, liveChaptersByManga]);
 
   const cacheExternalManga = useCallback((items: Manga | Manga[]) => {
     const list = Array.isArray(items) ? items : [items];
@@ -355,27 +385,21 @@ export function MangaProvider({ children }: { children: React.ReactNode }) {
   const getMangaBySlug = useCallback(
     (slug: string) => {
       const anilistId = parseAniListRouteId(slug);
-      return (
-        mangaCatalog.find(
-          (m) =>
-            m.slug === slug ||
-            m.id === slug ||
-            (anilistId !== null && m.anilistId === anilistId)
-        ) ||
-        cachedExternalManga[slug] ||
-        Object.values(cachedExternalManga).find(
-          (m) => m.slug === slug || (anilistId !== null && m.anilistId === anilistId)
-        )
+      return allKnownManga.find(
+        (m) =>
+          m.slug === slug ||
+          m.id === slug ||
+          (anilistId !== null && m.anilistId === anilistId)
       );
     },
-    [mangaCatalog, cachedExternalManga]
+    [allKnownManga]
   );
 
   const getMangaById = useCallback(
     (id: string) => {
-      return mangaCatalog.find((m) => m.id === id) || cachedExternalManga[id];
+      return allKnownManga.find((m) => m.id === id);
     },
-    [mangaCatalog, cachedExternalManga]
+    [allKnownManga]
   );
 
   const fetchOrGetMangaBySlug = useCallback(
@@ -399,6 +423,69 @@ export function MangaProvider({ children }: { children: React.ReactNode }) {
       }
     },
     [getMangaBySlug, cacheExternalManga]
+  );
+
+  const loadLiveChapters = useCallback(
+    async (manga: Manga): Promise<MangaChapter[]> => {
+      const existingLive = liveChaptersByManga[manga.id];
+      if (existingLive && existingLive.length > 0) {
+        return existingLive;
+      }
+
+      const inFlight = liveFetchInFlightRef.current[manga.id];
+      if (inFlight) return inFlight;
+
+      const task = (async () => {
+        setLoadingLiveChaptersMap((prev) => ({ ...prev, [manga.id]: true }));
+        try {
+          const params = new URLSearchParams({ title: manga.title });
+          if (manga.alternativeTitle) params.set('altTitle', manga.alternativeTitle);
+          const res = await fetch(`/api/manga/chapters?${params.toString()}`);
+          if (!res.ok) return manga.chapters;
+          const json = (await res.json()) as {
+            chapters?: Array<{
+              id: string;
+              chapterNumber: number;
+              volume?: number;
+              title: string;
+              releaseDate: string;
+            }>;
+          };
+          if (!json.chapters || json.chapters.length === 0) return manga.chapters;
+
+          const mapped: MangaChapter[] = json.chapters.map((ch) => ({
+            id: ch.id,
+            mangaId: manga.id,
+            chapterNumber: ch.chapterNumber,
+            volume: ch.volume,
+            title: ch.title,
+            releaseDate: ch.releaseDate,
+            pageCount: 0,
+            sourceType: 'pages',
+            licenseNote: '',
+            isPublished: true,
+            pages: [],
+          }));
+
+          setLiveChaptersByManga((prev) => ({ ...prev, [manga.id]: mapped }));
+          return mapped;
+        } catch {
+          return manga.chapters;
+        } finally {
+          setLoadingLiveChaptersMap((prev) => ({ ...prev, [manga.id]: false }));
+          delete liveFetchInFlightRef.current[manga.id];
+        }
+      })();
+
+      liveFetchInFlightRef.current[manga.id] = task;
+      return task;
+    },
+    [liveChaptersByManga]
+  );
+
+  const isLoadingLiveChapters = useCallback(
+    (mangaId: string) => Boolean(loadingLiveChaptersMap[mangaId]),
+    [loadingLiveChaptersMap]
   );
 
   const getChapterById = useCallback(
@@ -691,6 +778,8 @@ export function MangaProvider({ children }: { children: React.ReactNode }) {
       getMangaById,
       cacheExternalManga,
       fetchOrGetMangaBySlug,
+      loadLiveChapters,
+      isLoadingLiveChapters,
       getChapterById,
       mangaLibrary,
       readingProgress,
@@ -721,6 +810,8 @@ export function MangaProvider({ children }: { children: React.ReactNode }) {
       getMangaById,
       cacheExternalManga,
       fetchOrGetMangaBySlug,
+      loadLiveChapters,
+      isLoadingLiveChapters,
       getChapterById,
       mangaLibrary,
       readingProgress,

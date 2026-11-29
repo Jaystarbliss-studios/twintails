@@ -207,7 +207,7 @@ export function ProfilePage({ onNavigate }: ProfilePageProps) {
             <div className="space-y-1">
               <div className="flex flex-wrap items-center gap-3">
                 <h1 className="font-display text-2xl sm:text-3xl font-bold text-white">
-                  {profile?.displayName || 'Origin X Member'}
+                  {profile?.displayName || 'TwinTails Member'}
                 </h1>
                 {isAdmin && (
                   <span className="text-[11px] font-semibold text-madder-400">

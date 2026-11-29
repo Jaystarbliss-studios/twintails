@@ -1,14 +1,17 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  AlertTriangle,
+  ArrowDownWideNarrow,
   ArrowLeft,
+  ArrowUpNarrowWide,
   Check,
+  Download,
   Home,
   Loader2,
   Maximize,
   Minimize,
   Pause,
   Play,
+  Search,
   Settings,
   Shield,
   SkipBack,
@@ -17,10 +20,13 @@ import {
   Users,
   Volume2,
   VolumeX,
+  X,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useLibrary } from '../context/LibraryContext';
+import { VideoPlayer, type QualityLevelOption } from '../components/VideoPlayer';
 import { WatchPartyPanel, type PartyConnectionStatus } from '../components/WatchPartyPanel';
+import { downloadEpisodeVideo } from '../utils/episodeDownloader';
 import {
   getWatchPartyFromFirestore,
   postWatchPartyMessageToFirestore,
@@ -66,6 +72,8 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
   const {
     getAnimeBySlug,
     fetchOrGetAnimeBySlug,
+    loadLiveSeasons,
+    isLoadingLiveSeasons,
     getEpisodeById,
     videoSourcesMap,
     getEpisodeProgress,
@@ -96,9 +104,24 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
     };
   }, [slug, anime, fetchOrGetAnimeBySlug]);
 
+  useEffect(() => {
+    if (anime) {
+      void loadLiveSeasons(anime);
+    }
+  }, [anime?.id, loadLiveSeasons]);
+
   const episode = useMemo(
     () => (anime ? getEpisodeById(anime, episodeId) : undefined),
     [anime, episodeId, getEpisodeById]
+  );
+
+  const activeSeasonObj = useMemo(
+    () =>
+      anime
+        ? anime.seasons.find((s) => s.seasonNumber === (episode?.seasonNumber ?? 1)) ||
+          anime.seasons[0]
+        : undefined,
+    [anime, episode?.seasonNumber]
   );
 
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -169,10 +192,24 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(episode?.durationSeconds || 24);
+  const [isScrubbing, setIsScrubbing] = useState(false);
+  const [scrubTime, setScrubTime] = useState(0);
+  const [selectedSidebarSeason, setSelectedSidebarSeason] = useState<number>(
+    episode?.seasonNumber || 1
+  );
+  const [episodeSearch, setEpisodeSearch] = useState('');
+  const [episodeSortOrder, setEpisodeSortOrder] = useState<'asc' | 'desc'>('asc');
+  const [sidebarRangeIndex, setSidebarRangeIndex] = useState(0);
+  const [isDownloadingEpisode, setIsDownloadingEpisode] = useState(false);
+  const [downloadPct, setDownloadPct] = useState<number | null>(null);
+  const downloadAbortRef = useRef<AbortController | null>(null);
   const [volume, setVolume] = useState(0.85);
   const [isMuted, setIsMuted] = useState(false);
   const [playbackRate, setPlaybackRate] = useState(1);
   const [quality, setQuality] = useState<VideoQuality>(profile?.preferredQuality || '1080p');
+  const [streamQuality, setStreamQuality] = useState<string>('auto');
+  const [streamQualityOptions, setStreamQualityOptions] = useState<QualityLevelOption[]>([]);
+  const [streamSubtitleText, setStreamSubtitleText] = useState<string>('');
   const [audioTrack, setAudioTrack] = useState<AudioTrack>(() => {
     const paramAudio = new URLSearchParams(window.location.search).get('audio');
     if (paramAudio === 'dub' || paramAudio === 'sub') return paramAudio;
@@ -289,6 +326,9 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
 
   const hasDubStream = useMemo(() => {
     if (!effectiveSource) return false;
+    if (effectiveSource.sourceType === 'unavailable' || videoLoadFailed) {
+      return true;
+    }
     if (effectiveSource.sourceType === 'mp4') {
       return Boolean(
         effectiveSource.dubUrl1080p ||
@@ -300,7 +340,7 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
       return Boolean(effectiveSource.dubEmbedUrl);
     }
     return false;
-  }, [effectiveSource]);
+  }, [effectiveSource, videoLoadFailed]);
 
   const resolvedAudioTrack: AudioTrack =
     audioTrack === 'dub' && hasDubStream ? 'dub' : 'sub';
@@ -430,11 +470,15 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
     return () => window.removeEventListener(PLAYER_SHORTCUT_EVENT as any, handlePlayerShortcut);
   }, [togglePlay, toggleMute, toggleFullscreen, duration]);
 
-  const handleQualityChange = (newQuality: VideoQuality) => {
+  const handleQualityChange = (newQuality: string) => {
+    if (effectiveSource?.sourceType === 'unavailable' || videoLoadFailed) {
+      setStreamQuality(newQuality);
+      return;
+    }
     const v = videoRef.current;
     const savedTime = v ? v.currentTime : currentTime;
     const wasPlaying = v ? !v.paused : isPlaying;
-    setQuality(newQuality);
+    setQuality(newQuality as VideoQuality);
     window.setTimeout(() => {
       if (videoRef.current) {
         videoRef.current.currentTime = savedTime;
@@ -480,11 +524,13 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
 
   // Active subtitle cue
   const activeSubtitleText = useMemo(() => {
-    if (!episode || subtitleLang === 'off') return '';
+    if (subtitleLang === 'off') return '';
+    if (streamSubtitleText) return streamSubtitleText;
+    if (!episode) return '';
     const cue = episode.subtitles.find((c) => currentTime >= c.start && currentTime <= c.end);
     if (!cue) return '';
     return cue[subtitleLang];
-  }, [episode, subtitleLang, currentTime]);
+  }, [episode, subtitleLang, currentTime, streamSubtitleText]);
 
   const navigateWithParty = useCallback(
     (targetAnimeSlug: string, targetEpisodeId: string) => {
@@ -797,7 +843,7 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
   useEffect(() => {
     if (partyTransport !== 'firestore' || !firestoreRoomCode) return;
     if (!firebaseUser) {
-      setPartyError('Sign in with your Origin X account to join Watch Party #' + firestoreRoomCode + '.');
+      setPartyError('Sign in with your TwinTails account to join Watch Party #' + firestoreRoomCode + '.');
       return;
     }
 
@@ -964,7 +1010,7 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
 
     if (partyTransport === 'firestore') {
       if (!firebaseUser) {
-        setPartyError('Sign in with your Origin X account to host or join Watch Parties.');
+        setPartyError('Sign in with your TwinTails account to host or join Watch Parties.');
         return;
       }
       const code = generatePartyCode(6);
@@ -1012,7 +1058,7 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
 
     if (partyTransport === 'firestore') {
       if (!firebaseUser) {
-        setPartyError('Sign in with your Origin X account to join Watch Parties.');
+        setPartyError('Sign in with your TwinTails account to join Watch Parties.');
         return;
       }
       try {
@@ -1131,12 +1177,87 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
     return () => window.clearTimeout(t);
   }, [nextCountdown, adjacent.next, anime, canControlPartyPlayback, emitPartyPlayback, navigateWithParty]);
 
-  if (!anime && loadingExternal) {
+  // Sync sidebar season selection when switching playing episodes
+  useEffect(() => {
+    if (episode?.seasonNumber) {
+      setSelectedSidebarSeason(episode.seasonNumber);
+    }
+  }, [episode?.seasonNumber, anime?.id]);
+
+  useEffect(() => {
+    setSidebarRangeIndex(0);
+  }, [selectedSidebarSeason, episodeSortOrder, anime?.id]);
+
+  useEffect(() => {
+    return () => {
+      downloadAbortRef.current?.abort();
+    };
+  }, []);
+
+  const sidebarSeasonObj = useMemo(
+    () =>
+      anime
+        ? anime.seasons.find((s) => s.seasonNumber === selectedSidebarSeason) || anime.seasons[0]
+        : undefined,
+    [anime, selectedSidebarSeason]
+  );
+
+  const filteredSidebarEpisodes = useMemo(() => {
+    const base = sidebarSeasonObj?.episodes ? [...sidebarSeasonObj.episodes] : [];
+    const query = episodeSearch.trim().toLowerCase();
+    const matched = query
+      ? base.filter((ep) => {
+          const epStr = String(ep.episodeNumber);
+          return (
+            epStr === query ||
+            epStr.includes(query) ||
+            `ep ${epStr}`.includes(query) ||
+            `episode ${epStr}`.includes(query) ||
+            ep.title.toLowerCase().includes(query)
+          );
+        })
+      : base;
+
+    matched.sort((a, b) =>
+      episodeSortOrder === 'asc'
+        ? a.episodeNumber - b.episodeNumber
+        : b.episodeNumber - a.episodeNumber
+    );
+    return matched;
+  }, [sidebarSeasonObj, episodeSearch, episodeSortOrder]);
+
+  const SIDEBAR_PAGE_SIZE = 100;
+  const sidebarEpisodeRanges = useMemo(() => {
+    if (episodeSearch.trim() || filteredSidebarEpisodes.length <= SIDEBAR_PAGE_SIZE) {
+      return [];
+    }
+    const ranges: Array<{ label: string; startIdx: number; endIdx: number }> = [];
+    for (let i = 0; i < filteredSidebarEpisodes.length; i += SIDEBAR_PAGE_SIZE) {
+      const slice = filteredSidebarEpisodes.slice(i, i + SIDEBAR_PAGE_SIZE);
+      ranges.push({
+        label: `${slice[0].episodeNumber}–${slice[slice.length - 1].episodeNumber}`,
+        startIdx: i,
+        endIdx: i + slice.length,
+      });
+    }
+    return ranges;
+  }, [filteredSidebarEpisodes, episodeSearch]);
+
+  const visibleSidebarEpisodes = useMemo(() => {
+    if (sidebarEpisodeRanges.length === 0) return filteredSidebarEpisodes;
+    const safeIdx = Math.min(sidebarRangeIndex, sidebarEpisodeRanges.length - 1);
+    const r = sidebarEpisodeRanges[safeIdx];
+    return filteredSidebarEpisodes.slice(r.startIdx, r.endIdx);
+  }, [filteredSidebarEpisodes, sidebarEpisodeRanges, sidebarRangeIndex]);
+
+  const loadingLiveSeasons = anime ? isLoadingLiveSeasons(anime.id) : false;
+
+  if ((!anime && loadingExternal) || (anime && !episode && loadingLiveSeasons)) {
     return (
       <main className="min-h-screen bg-[#07070B] pt-28 pb-16 px-4 flex items-center justify-center">
         <div className="text-center space-y-3">
           <Loader2 className="w-9 h-9 text-madder-400 animate-spin mx-auto" />
-          <p className="text-sm font-mono text-slate-300">Loading episode metadata...</p>
+          <p className="text-sm font-mono text-slate-300">Loading episode...</p>
         </div>
       </main>
     );
@@ -1173,7 +1294,51 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
   }
 
   const savedProgress = getEpisodeProgress(anime.id, episode.id);
-  const progressPct = duration > 0 ? Math.min(100, (currentTime / duration) * 100) : 0;
+  const displayedTime = isScrubbing ? scrubTime : currentTime;
+  const progressPct = duration > 0 ? Math.min(100, (displayedTime / duration) * 100) : 0;
+
+  const handleDownloadCurrentEpisode = async () => {
+    if (isDownloadingEpisode) {
+      downloadAbortRef.current?.abort();
+      setIsDownloadingEpisode(false);
+      setDownloadPct(null);
+      notify('info', 'Episode download cancelled.');
+      return;
+    }
+
+    const controller = new AbortController();
+    downloadAbortRef.current = controller;
+    setIsDownloadingEpisode(true);
+    setDownloadPct(null);
+    notify('info', `Preparing Season ${episode.seasonNumber} Episode ${episode.episodeNumber} download...`);
+
+    try {
+      await downloadEpisodeVideo({
+        animeTitle: activeSeasonObj?.streamTitle || anime.title,
+        anilistId: activeSeasonObj?.anilistId || anime.anilistId,
+        seasonNumber: activeSeasonObj?.anilistId ? 1 : episode.seasonNumber,
+        episodeNumber: episode.episodeNumber,
+        audioTrack: resolvedAudioTrack,
+        quality: streamQuality !== 'auto' ? streamQuality : quality,
+        signal: controller.signal,
+        onProgress: (pct) => setDownloadPct(pct),
+      });
+      notify('success', `Episode ${episode.episodeNumber} saved.`);
+    } catch (err) {
+      if (!controller.signal.aborted) {
+        notify(
+          'error',
+          err instanceof Error ? err.message : 'Unable to download this episode right now.'
+        );
+      }
+    } finally {
+      if (downloadAbortRef.current === controller) {
+        downloadAbortRef.current = null;
+        setIsDownloadingEpisode(false);
+        setDownloadPct(null);
+      }
+    }
+  };
   const fallbackBackPath = `/anime/${anime.slug}`;
   const handleBackClick = () => {
     if (onGoBack) {
@@ -1230,18 +1395,14 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
                   : 'Watch Party'}
               </span>
             </button>
-            <span
-              className={`inline-flex items-center p-0 bg-transparent border-0 text-[11px] font-medium ${
-                effectiveSource.sourceType === 'unavailable' || videoLoadFailed
-                  ? 'text-amber-300'
-                  : 'text-slate-300 max-w-[240px] truncate'
-              }`}
-              title={effectiveSource.licenseNote}
-            >
-              {effectiveSource.sourceType === 'unavailable' || videoLoadFailed
-                ? 'Stream Unavailable'
-                : effectiveSource.licenseNote || 'Authorized Stream'}
-            </span>
+            {effectiveSource.sourceType !== 'unavailable' && !videoLoadFailed && (
+              <span
+                className="inline-flex items-center p-0 bg-transparent border-0 text-[11px] font-medium text-slate-300 max-w-[240px] truncate"
+                title={effectiveSource.licenseNote}
+              >
+                {effectiveSource.licenseNote || 'Authorized Stream'}
+              </span>
+            )}
             {isAdmin && (
               <button
                 type="button"
@@ -1263,63 +1424,9 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
               ref={playerContainerRef}
               onMouseMove={revealControls}
               onMouseLeave={() => isPlaying && setControlsVisible(false)}
-              className={`relative w-full rounded-2xl overflow-hidden bg-black border border-white/10 shadow-2xl select-none ${
-                effectiveSource.sourceType === 'unavailable' || videoLoadFailed
-                  ? 'min-h-[300px] sm:min-h-0 sm:aspect-video'
-                  : 'aspect-video'
-              }`}
+              className="relative w-full aspect-video rounded-2xl overflow-hidden bg-black border border-white/10 shadow-2xl select-none"
             >
-              {effectiveSource.sourceType === 'unavailable' || videoLoadFailed ? (
-                /* Honest Content Unavailable State */
-                <div className="relative sm:absolute sm:inset-0 min-h-[300px] sm:min-h-0 flex flex-col items-center justify-center p-5 sm:p-8 text-center bg-gradient-to-br from-[#121320] via-[#090A10] to-[#07070B]">
-                  <img
-                    src={episode.thumbnail || anime.coverImage}
-                    alt={episode.title}
-                    referrerPolicy="no-referrer"
-                    className="absolute inset-0 w-full h-full object-cover opacity-20 blur-sm pointer-events-none"
-                  />
-                  <div className="relative z-10 max-w-md space-y-3 sm:space-y-4">
-                    <div className="mx-auto flex items-center justify-center text-amber-300">
-                      <AlertTriangle className="w-6 h-6 sm:w-8 sm:h-8" />
-                    </div>
-                    <h2 className="font-display text-lg sm:text-2xl font-bold text-white">
-                      Stream Currently Unavailable
-                    </h2>
-                    <p className="text-xs sm:text-sm text-slate-300 leading-relaxed">
-                      {effectiveSource.licenseNote ||
-                        'This episode does not currently have an authorized playback stream in your region.'}
-                    </p>
-                    <div className="flex flex-wrap items-center justify-center gap-4 pt-1 sm:pt-2">
-                      {isAdmin && (
-                        <button
-                          type="button"
-                          onClick={() => setAdminModalOpen(true)}
-                          className="inline-flex items-center gap-1.5 p-0 bg-transparent border-0 text-xs font-semibold text-sky-400 hover:text-sky-300 cursor-pointer"
-                        >
-                          <Shield className="w-3.5 h-3.5" />
-                          <span>Attach Authorized Source</span>
-                        </button>
-                      )}
-                      {adjacent.previous && (
-                        <button
-                          type="button"
-                          onClick={() => onNavigate(`/watch/${anime.slug}/${adjacent.previous!.id}`)}
-                          className="p-0 bg-transparent border-0 text-xs font-semibold text-slate-200 hover:text-white cursor-pointer"
-                        >
-                          Previous Episode
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        onClick={handleBackClick}
-                        className="p-0 bg-transparent border-0 text-xs font-semibold text-madder-400 hover:text-madder-300 cursor-pointer"
-                      >
-                        Back
-                      </button>
-                    </div>
-                  </div>
-                </div>
-              ) : effectiveSource.sourceType === 'embed' && activeEmbedUrl ? (
+              {effectiveSource.sourceType === 'embed' && activeEmbedUrl ? (
                 /* Authorized Streaming Embed */
                 <iframe
                   src={activeEmbedUrl}
@@ -1329,96 +1436,202 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
                   className="w-full h-full border-0"
                 />
               ) : (
-                /* Custom HTML5 Video Player */
+                /* Unified Cinema Video Player */
                 <>
-                  <video
-                    ref={videoRef}
-                    src={activeVideoUrl}
-                    poster={episode.thumbnail || anime.coverImage}
-                    playsInline
-                    preload="metadata"
-                    onClick={togglePlay}
-                    onLoadedMetadata={(e) => {
-                      const v = e.currentTarget;
-                      setDuration(v.duration || episode.durationSeconds);
-                      v.volume = volume;
-                      v.playbackRate = playbackRate;
+                  {effectiveSource.sourceType === 'unavailable' || videoLoadFailed ? (
+                    <VideoPlayer
+                      animeTitle={activeSeasonObj?.streamTitle || anime.title}
+                      anilistId={activeSeasonObj?.anilistId || anime.anilistId}
+                      seasonNumber={activeSeasonObj?.anilistId ? 1 : episode.seasonNumber}
+                      episodeNumber={episode.episodeNumber}
+                      episodeId={episode.id}
+                      poster={episode.thumbnail || anime.coverImage}
+                      audioTrack={resolvedAudioTrack}
+                      preferredQuality={streamQuality}
+                      subtitleLang={subtitleLang}
+                      controlsMode="external"
+                      externalVideoRef={videoRef}
+                      initialPositionSeconds={
+                        savedProgress && !savedProgress.completed ? savedProgress.positionSeconds : 0
+                      }
+                      isAdmin={isAdmin}
+                      onManageSource={() => setAdminModalOpen(true)}
+                      onTogglePlay={togglePlay}
+                      onQualityLevelsChange={setStreamQualityOptions}
+                      onSubtitleCueChange={setStreamSubtitleText}
+                      onLoadedMetadata={(e) => {
+                        const v = e.currentTarget;
+                        if (Number.isFinite(v.duration) && v.duration > 0) {
+                          setDuration(v.duration);
+                        } else {
+                          setDuration(episode.durationSeconds);
+                        }
+                        v.volume = volume;
+                        v.playbackRate = playbackRate;
+                        if (partyStateRef.current && partyStateRef.current.episodeId === episode.id) {
+                          applyRemotePlayback(partyStateRef.current, true);
+                          restoredPositionRef.current = episode.id;
+                        }
+                      }}
+                      onDurationChange={(e) => {
+                        const v = e.currentTarget;
+                        if (Number.isFinite(v.duration) && v.duration > 0) {
+                          setDuration(v.duration);
+                        }
+                      }}
+                      onTimeUpdate={(e) => {
+                        const v = e.currentTarget;
+                        if (!isScrubbing) {
+                          setCurrentTime(v.currentTime);
+                        }
+                        if (Number.isFinite(v.duration) && v.duration > 0 && Math.abs(v.duration - duration) > 1) {
+                          setDuration(v.duration);
+                        }
+                        const floored = Math.floor(v.currentTime);
+                        if (floored > 0 && floored % 4 === 0 && floored !== lastSavedSecRef.current) {
+                          lastSavedSecRef.current = floored;
+                          persistProgress(v.currentTime, v.duration || episode.durationSeconds);
+                        }
+                      }}
+                      onPlay={(e) => {
+                        setIsPlaying(true);
+                        setNextCountdown(null);
+                        revealControls();
+                        emitPartyPlayback('play', {
+                          positionSeconds: e.currentTarget.currentTime,
+                          isPlaying: true,
+                        });
+                      }}
+                      onPause={(e) => {
+                        setIsPlaying(false);
+                        setControlsVisible(true);
+                        persistProgress(
+                          e.currentTarget.currentTime,
+                          e.currentTarget.duration || episode.durationSeconds
+                        );
+                        emitPartyPlayback('pause', {
+                          positionSeconds: e.currentTarget.currentTime,
+                          isPlaying: false,
+                        });
+                      }}
+                      onSeeked={(e) => {
+                        setCurrentTime(e.currentTarget.currentTime);
+                        persistProgress(
+                          e.currentTarget.currentTime,
+                          e.currentTarget.duration || episode.durationSeconds
+                        );
+                        emitPartyPlayback('seek', {
+                          positionSeconds: e.currentTarget.currentTime,
+                          isPlaying: !e.currentTarget.paused,
+                        });
+                      }}
+                      onEnded={(e) => {
+                        setIsPlaying(false);
+                        setControlsVisible(true);
+                        const dur = e.currentTarget.duration || episode.durationSeconds;
+                        persistProgress(dur, dur);
+                        if (autoNext && adjacent.next && canControlPartyPlayback) {
+                          setNextCountdown(5);
+                        }
+                      }}
+                    />
+                  ) : (
+                    <video
+                      ref={videoRef}
+                      src={activeVideoUrl}
+                      poster={episode.thumbnail || anime.coverImage}
+                      playsInline
+                      preload="metadata"
+                      onClick={togglePlay}
+                      onLoadedMetadata={(e) => {
+                        const v = e.currentTarget;
+                        setDuration(v.duration || episode.durationSeconds);
+                        v.volume = volume;
+                        v.playbackRate = playbackRate;
 
-                      if (partyStateRef.current && partyStateRef.current.episodeId === episode.id) {
-                        applyRemotePlayback(partyStateRef.current, true);
+                        if (partyStateRef.current && partyStateRef.current.episodeId === episode.id) {
+                          applyRemotePlayback(partyStateRef.current, true);
+                          restoredPositionRef.current = episode.id;
+                          return;
+                        }
+
+                        // Resume from saved position once per episode load
+                        if (
+                          restoredPositionRef.current !== episode.id &&
+                          savedProgress &&
+                          !savedProgress.completed &&
+                          savedProgress.positionSeconds > 1 &&
+                          savedProgress.positionSeconds < (v.duration || episode.durationSeconds) - 1
+                        ) {
+                          v.currentTime = savedProgress.positionSeconds;
+                          setCurrentTime(savedProgress.positionSeconds);
+                        }
                         restoredPositionRef.current = episode.id;
-                        return;
-                      }
-
-                      // Resume from saved position once per episode load
-                      if (
-                        restoredPositionRef.current !== episode.id &&
-                        savedProgress &&
-                        !savedProgress.completed &&
-                        savedProgress.positionSeconds > 1 &&
-                        savedProgress.positionSeconds < (v.duration || episode.durationSeconds) - 1
-                      ) {
-                        v.currentTime = savedProgress.positionSeconds;
-                        setCurrentTime(savedProgress.positionSeconds);
-                      }
-                      restoredPositionRef.current = episode.id;
-                    }}
-                    onTimeUpdate={(e) => {
-                      const v = e.currentTarget;
-                      setCurrentTime(v.currentTime);
-                      const floored = Math.floor(v.currentTime);
-                      if (
-                        floored > 0 &&
-                        floored % 4 === 0 &&
-                        floored !== lastSavedSecRef.current
-                      ) {
-                        lastSavedSecRef.current = floored;
-                        persistProgress(v.currentTime, v.duration || episode.durationSeconds);
-                      }
-                    }}
-                    onPlay={(e) => {
-                      setIsPlaying(true);
-                      setNextCountdown(null);
-                      revealControls();
-                      emitPartyPlayback('play', {
-                        positionSeconds: e.currentTarget.currentTime,
-                        isPlaying: true,
-                      });
-                    }}
-                    onPause={(e) => {
-                      setIsPlaying(false);
-                      setControlsVisible(true);
-                      persistProgress(
-                        e.currentTarget.currentTime,
-                        e.currentTarget.duration || episode.durationSeconds
-                      );
-                      emitPartyPlayback('pause', {
-                        positionSeconds: e.currentTarget.currentTime,
-                        isPlaying: false,
-                      });
-                    }}
-                    onSeeked={(e) => {
-                      persistProgress(
-                        e.currentTarget.currentTime,
-                        e.currentTarget.duration || episode.durationSeconds
-                      );
-                      emitPartyPlayback('seek', {
-                        positionSeconds: e.currentTarget.currentTime,
-                        isPlaying: !e.currentTarget.paused,
-                      });
-                    }}
-                    onEnded={(e) => {
-                      setIsPlaying(false);
-                      setControlsVisible(true);
-                      const dur = e.currentTarget.duration || episode.durationSeconds;
-                      persistProgress(dur, dur);
-                      if (autoNext && adjacent.next && canControlPartyPlayback) {
-                        setNextCountdown(5);
-                      }
-                    }}
-                    onError={() => setVideoLoadFailed(true)}
-                    className="w-full h-full object-contain bg-black cursor-pointer"
-                  />
+                      }}
+                      onDurationChange={(e) => {
+                        if (Number.isFinite(e.currentTarget.duration) && e.currentTarget.duration > 0) {
+                          setDuration(e.currentTarget.duration);
+                        }
+                      }}
+                      onTimeUpdate={(e) => {
+                        const v = e.currentTarget;
+                        if (!isScrubbing) {
+                          setCurrentTime(v.currentTime);
+                        }
+                        const floored = Math.floor(v.currentTime);
+                        if (
+                          floored > 0 &&
+                          floored % 4 === 0 &&
+                          floored !== lastSavedSecRef.current
+                        ) {
+                          lastSavedSecRef.current = floored;
+                          persistProgress(v.currentTime, v.duration || episode.durationSeconds);
+                        }
+                      }}
+                      onPlay={(e) => {
+                        setIsPlaying(true);
+                        setNextCountdown(null);
+                        revealControls();
+                        emitPartyPlayback('play', {
+                          positionSeconds: e.currentTarget.currentTime,
+                          isPlaying: true,
+                        });
+                      }}
+                      onPause={(e) => {
+                        setIsPlaying(false);
+                        setControlsVisible(true);
+                        persistProgress(
+                          e.currentTarget.currentTime,
+                          e.currentTarget.duration || episode.durationSeconds
+                        );
+                        emitPartyPlayback('pause', {
+                          positionSeconds: e.currentTarget.currentTime,
+                          isPlaying: false,
+                        });
+                      }}
+                      onSeeked={(e) => {
+                        persistProgress(
+                          e.currentTarget.currentTime,
+                          e.currentTarget.duration || episode.durationSeconds
+                        );
+                        emitPartyPlayback('seek', {
+                          positionSeconds: e.currentTarget.currentTime,
+                          isPlaying: !e.currentTarget.paused,
+                        });
+                      }}
+                      onEnded={(e) => {
+                        setIsPlaying(false);
+                        setControlsVisible(true);
+                        const dur = e.currentTarget.duration || episode.durationSeconds;
+                        persistProgress(dur, dur);
+                        if (autoNext && adjacent.next && canControlPartyPlayback) {
+                          setNextCountdown(5);
+                        }
+                      }}
+                      onError={() => setVideoLoadFailed(true)}
+                      className="w-full h-full object-contain bg-black cursor-pointer"
+                    />
+                  )}
 
                   {/* Rendered Subtitles Overlay */}
                   {activeSubtitleText && (
@@ -1472,6 +1685,7 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
 
                   {/* Interactive Controls Bar */}
                   <div
+                    onClick={(e) => e.stopPropagation()}
                     className={`absolute inset-x-0 bottom-0 z-20 bg-gradient-to-t from-black/95 via-black/70 to-transparent px-3 sm:px-4 pt-10 pb-3 transition-opacity duration-200 ${
                       controlsVisible || !isPlaying ? 'opacity-100' : 'opacity-0 pointer-events-none'
                     }`}
@@ -1482,18 +1696,33 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
                         type="range"
                         aria-label="Seek playback timeline"
                         min={0}
-                        max={duration || 24}
+                        max={duration > 0 ? duration : 1}
                         step={0.1}
-                        value={currentTime}
-                        onChange={(e) => {
-                          const t = Number(e.target.value);
-                          setCurrentTime(t);
-                          if (videoRef.current) videoRef.current.currentTime = t;
+                        value={Math.min(displayedTime, duration > 0 ? duration : 1)}
+                        onPointerDown={() => {
+                          setIsScrubbing(true);
+                          setScrubTime(currentTime);
                         }}
+                        onChange={(e) => {
+                          const raw = Number(e.target.value);
+                          const clamped = Math.max(0, Math.min(raw, duration > 0 ? duration : raw));
+                          setScrubTime(clamped);
+                          setCurrentTime(clamped);
+                          if (videoRef.current && Number.isFinite(clamped)) {
+                            try {
+                              videoRef.current.currentTime = clamped;
+                            } catch {
+                              // ignore if metadata not yet seekable
+                            }
+                          }
+                        }}
+                        onPointerUp={() => setIsScrubbing(false)}
+                        onTouchEnd={() => setIsScrubbing(false)}
+                        onBlur={() => setIsScrubbing(false)}
                         style={{
                           background: `linear-gradient(to right, #C4253B ${progressPct}%, rgba(255,255,255,0.22) ${progressPct}%)`,
                         }}
-                        className="w-full h-1.5 rounded-full appearance-none cursor-pointer accent-madder-500"
+                        className="w-full h-1.5 hover:h-2 transition-all rounded-full appearance-none cursor-pointer accent-madder-500"
                       />
                     </div>
 
@@ -1589,7 +1818,7 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
 
                         {/* Time Display */}
                         <span className="text-xs font-mono tabular-nums text-slate-200 ml-1">
-                          {formatDuration(currentTime)} / {formatDuration(duration)}
+                          {formatDuration(displayedTime)} / {formatDuration(duration)}
                         </span>
                       </div>
 
@@ -1695,16 +1924,35 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
                           <label htmlFor="player-quality" className="sr-only">
                             Video Quality
                           </label>
-                          <select
-                            id="player-quality"
-                            value={quality}
-                            onChange={(e) => handleQualityChange(e.target.value as VideoQuality)}
-                            className="bg-transparent border-0 p-0 text-xs font-mono text-white focus:outline-none cursor-pointer"
-                          >
-                            <option value="1080p" className="bg-[#11121B]">1080p</option>
-                            <option value="720p" className="bg-[#11121B]">720p</option>
-                            <option value="480p" className="bg-[#11121B]">480p</option>
-                          </select>
+                          {effectiveSource.sourceType === 'unavailable' || videoLoadFailed ? (
+                            <select
+                              id="player-quality"
+                              value={streamQuality}
+                              onChange={(e) => handleQualityChange(e.target.value)}
+                              className="bg-transparent border-0 p-0 text-xs font-mono text-white focus:outline-none cursor-pointer"
+                            >
+                              <option value="auto" className="bg-[#11121B]">Auto</option>
+                              {(streamQualityOptions.length > 0
+                                ? streamQualityOptions.map((o) => o.label)
+                                : ['1080p', '720p', '480p', '360p']
+                              ).map((label) => (
+                                <option key={label} value={label} className="bg-[#11121B]">
+                                  {label}
+                                </option>
+                              ))}
+                            </select>
+                          ) : (
+                            <select
+                              id="player-quality"
+                              value={quality}
+                              onChange={(e) => handleQualityChange(e.target.value)}
+                              className="bg-transparent border-0 p-0 text-xs font-mono text-white focus:outline-none cursor-pointer"
+                            >
+                              <option value="1080p" className="bg-[#11121B]">1080p</option>
+                              <option value="720p" className="bg-[#11121B]">720p</option>
+                              <option value="480p" className="bg-[#11121B]">480p</option>
+                            </select>
+                          )}
                         </div>
 
                         {/* Fullscreen */}
@@ -1731,7 +1979,8 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
             <div className="py-2 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <p className="text-xs font-mono text-madder-300">
-                  Season {episode.seasonNumber} · Episode {episode.episodeNumber}
+                  {activeSeasonObj?.title || `Season ${episode.seasonNumber}`} · Episode{' '}
+                  {episode.episodeNumber}
                 </p>
                 <div className="flex flex-wrap items-center gap-4">
                   <div
@@ -1767,6 +2016,34 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
                       {hasDubStream ? 'English Dub' : 'Dub Unavailable'}
                     </button>
                   </div>
+
+                  <button
+                    type="button"
+                    onClick={() => void handleDownloadCurrentEpisode()}
+                    title={isDownloadingEpisode ? 'Click to cancel download' : 'Download full episode'}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-lg border text-xs font-semibold transition-colors cursor-pointer ${
+                      isDownloadingEpisode
+                        ? 'bg-madder-600/20 border-madder-500 text-madder-300 hover:bg-madder-600/30'
+                        : 'bg-[#11121B] border-white/15 text-slate-200 hover:border-madder-500/70 hover:text-white'
+                    }`}
+                  >
+                    {isDownloadingEpisode ? (
+                      <>
+                        <Loader2 className="w-3.5 h-3.5 animate-spin text-madder-400" />
+                        <span>
+                          {downloadPct !== null
+                            ? `Downloading ${downloadPct}% · Cancel`
+                            : 'Downloading... · Cancel'}
+                        </span>
+                      </>
+                    ) : (
+                      <>
+                        <Download className="w-3.5 h-3.5 text-madder-400" />
+                        <span>Download Episode</span>
+                      </>
+                    )}
+                  </button>
+
                   <span className="text-xs font-mono text-slate-400">
                     Aired {episode.airedDate}
                   </span>
@@ -1845,10 +2122,140 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
               />
             ) : (
               <div className="space-y-3">
-                <h2 className="font-display text-sm font-semibold text-white">Up Next & Episodes</h2>
-                <div className="divide-y divide-white/[0.06] max-h-[500px] overflow-y-auto pr-1">
-                  {anime.seasons.flatMap((s) =>
-                    s.episodes.map((ep) => {
+                {/* Season Switcher Tabs */}
+                <div className="space-y-2.5 border-b border-white/[0.08] pb-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <h2 className="font-display text-sm font-semibold text-white">
+                        Seasons &amp; Episodes
+                      </h2>
+                      {loadingLiveSeasons && (
+                        <Loader2
+                          className="w-3.5 h-3.5 text-madder-400 animate-spin"
+                          aria-label="Loading seasons"
+                        />
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setEpisodeSortOrder((prev) => (prev === 'asc' ? 'desc' : 'asc'))
+                      }
+                      title={
+                        episodeSortOrder === 'asc'
+                          ? 'Sorted Lowest to Highest — click to reverse'
+                          : 'Sorted Highest to Lowest — click to reverse'
+                      }
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-[#11121B] border border-white/10 hover:border-madder-500/60 text-[11px] font-medium text-slate-300 hover:text-white transition-colors cursor-pointer"
+                    >
+                      {episodeSortOrder === 'asc' ? (
+                        <>
+                          <ArrowUpNarrowWide className="w-3 h-3 text-madder-400" />
+                          <span>1 → {sidebarSeasonObj?.episodes.length ?? ''}</span>
+                        </>
+                      ) : (
+                        <>
+                          <ArrowDownWideNarrow className="w-3 h-3 text-madder-400" />
+                          <span>{sidebarSeasonObj?.episodes.length ?? ''} → 1</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+
+                  {/* Season Tabs Bar */}
+                  <div
+                    role="tablist"
+                    aria-label="Select season"
+                    className="flex items-center gap-3 overflow-x-auto pb-1 no-scrollbar"
+                  >
+                    {anime.seasons.map((s) => {
+                      const isSelected = s.seasonNumber === sidebarSeasonObj?.seasonNumber;
+                      const isPlayingSeason = s.seasonNumber === episode.seasonNumber;
+                      return (
+                        <button
+                          key={s.seasonNumber}
+                          type="button"
+                          role="tab"
+                          aria-selected={isSelected}
+                          onClick={() => setSelectedSidebarSeason(s.seasonNumber)}
+                          className={`shrink-0 px-2.5 py-1 rounded-md text-xs font-semibold border transition-colors cursor-pointer whitespace-nowrap ${
+                            isSelected
+                              ? 'bg-madder-600/20 border-madder-500 text-madder-300'
+                              : isPlayingSeason
+                              ? 'bg-[#11121B] border-madder-500/35 text-slate-200 hover:text-white'
+                              : 'bg-[#11121B] border-white/10 text-slate-400 hover:text-white'
+                          }`}
+                        >
+                          {s.title}{' '}
+                          <span className="font-mono text-[10px] opacity-75">
+                            ({s.episodes.length})
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {/* Episode Search Input */}
+                  <div className="relative">
+                    <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      type="text"
+                      value={episodeSearch}
+                      onChange={(e) => setEpisodeSearch(e.target.value)}
+                      placeholder="Search episode # or title..."
+                      aria-label="Search episodes in season"
+                      className="w-full pl-8 pr-7 py-1.5 rounded-lg bg-[#11121B] border border-white/10 focus:border-madder-500/70 focus:outline-none text-xs text-white placeholder:text-slate-500"
+                    />
+                    {episodeSearch && (
+                      <button
+                        type="button"
+                        aria-label="Clear episode search"
+                        onClick={() => setEpisodeSearch('')}
+                        className="absolute right-2 top-1/2 -translate-y-1/2 p-0 bg-transparent border-0 text-slate-400 hover:text-white cursor-pointer"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
+
+                  {/* Range Jumper for long seasons (>100 eps) */}
+                  {sidebarEpisodeRanges.length > 0 && (
+                    <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 no-scrollbar">
+                      {sidebarEpisodeRanges.map((r, idx) => (
+                        <button
+                          key={r.label}
+                          type="button"
+                          onClick={() => setSidebarRangeIndex(idx)}
+                          className={`shrink-0 px-2 py-0.5 rounded text-[10px] font-mono border transition-colors cursor-pointer ${
+                            idx === sidebarRangeIndex
+                              ? 'bg-madder-600/20 border-madder-500 text-madder-300'
+                              : 'bg-[#11121B] border-white/10 text-slate-400 hover:text-white'
+                          }`}
+                        >
+                          {r.label}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                {/* Scrollable Episode List for Selected Season */}
+                {visibleSidebarEpisodes.length === 0 ? (
+                  <div className="py-8 text-center space-y-2">
+                    <p className="text-xs text-slate-400">
+                      No episodes matched &ldquo;{episodeSearch}&rdquo;.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => setEpisodeSearch('')}
+                      className="p-0 bg-transparent border-0 text-xs font-semibold text-madder-400 hover:text-madder-300 cursor-pointer"
+                    >
+                      Clear search
+                    </button>
+                  </div>
+                ) : (
+                  <div className="divide-y divide-white/[0.06] max-h-[540px] overflow-y-auto pr-1">
+                    {visibleSidebarEpisodes.map((ep) => {
                       const active = ep.id === episode.id;
                       const prog = getEpisodeProgress(anime.id, ep.id);
                       return (
@@ -1867,35 +2274,47 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
                             }
                             navigateWithParty(anime.slug, ep.id);
                           }}
-                          className={`w-full flex items-center gap-3 py-2.5 px-0 bg-transparent border-0 text-left transition-colors cursor-pointer ${
+                          className={`w-full flex items-center gap-3 py-2.5 px-1.5 rounded-lg bg-transparent border-0 text-left transition-colors cursor-pointer ${
                             active
-                              ? 'text-madder-400'
-                              : 'hover:text-madder-300'
+                              ? 'bg-madder-600/15 text-madder-400'
+                              : 'hover:bg-white/[0.03] hover:text-madder-300'
                           }`}
                         >
                           <img
                             src={ep.thumbnail}
                             alt={ep.title}
+                            loading="lazy"
                             referrerPolicy="no-referrer"
-                            className="w-20 h-12 rounded-md object-cover shrink-0"
+                            className="w-20 h-12 rounded-md object-cover shrink-0 bg-[#171825]"
                           />
                           <div className="min-w-0 flex-1">
                             <div className="flex items-center justify-between gap-1">
-                              <span className={`text-[11px] font-mono ${active ? 'text-madder-400' : 'text-slate-400'}`}>
+                              <span
+                                className={`text-[11px] font-mono ${
+                                  active ? 'text-madder-400 font-semibold' : 'text-slate-400'
+                                }`}
+                              >
                                 S{ep.seasonNumber} E{ep.episodeNumber}
+                                {active ? ' · Playing' : ''}
                               </span>
                               {prog?.completed && <Check className="w-3.5 h-3.5 text-madder-400" />}
                             </div>
-                            <p className={`text-xs font-semibold truncate ${active ? 'text-madder-300' : 'text-white'}`}>{ep.title}</p>
+                            <p
+                              className={`text-xs font-semibold truncate ${
+                                active ? 'text-madder-300' : 'text-white'
+                              }`}
+                            >
+                              {ep.title}
+                            </p>
                             <p className="text-[11px] font-mono text-slate-500">
                               {formatDuration(ep.durationSeconds)}
                             </p>
                           </div>
                         </button>
                       );
-                    })
-                  )}
-                </div>
+                    })}
+                  </div>
+                )}
               </div>
             )}
           </aside>

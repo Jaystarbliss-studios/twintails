@@ -19,7 +19,7 @@ export class ErrorBoundary extends React.Component<{ children: React.ReactNode }
   }
 
   componentDidCatch(error: Error) {
-    console.error('Origin X ErrorBoundary caught:', error);
+    console.error('TwinTails ErrorBoundary caught:', error);
   }
 
   render() {

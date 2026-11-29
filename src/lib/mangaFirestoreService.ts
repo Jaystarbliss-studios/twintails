@@ -233,7 +233,7 @@ export async function saveMangaChapterWithPages(
     releaseDate: clampString(chapter.releaseDate || new Date().toISOString().slice(0, 10), 32),
     pageCount: Math.max(0, Math.min(500, chapter.pages.length || chapter.pageCount || 0)),
     sourceType: chapter.sourceType || 'pages',
-    licenseNote: clampString(chapter.licenseNote || 'Origin X Authorized Manga Reader', 240),
+    licenseNote: clampString(chapter.licenseNote || 'TwinTails Manga Reader', 240),
     isPublished: chapter.isPublished !== false,
     updatedBy,
     updatedAt: serverTimestamp(),
