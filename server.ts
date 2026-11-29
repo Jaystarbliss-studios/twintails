@@ -669,9 +669,30 @@ async function startServer() {
   } else {
     const distDir = path.resolve(__dirname, 'dist');
     app.use(express.static(distDir));
-    app.get('*', (_req, res) => {
+    app.get('*', (req, res) => {
       const indexHtml = path.join(distDir, 'index.html');
       if (fs.existsSync(indexHtml)) {
+        const rawHost = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+          .split(',')[0]
+          .trim();
+        const safeHost = /^[a-zA-Z0-9.-]+(:\d{1,5})?$/.test(rawHost) ? rawHost : '';
+        const rawProto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https')
+          .split(',')[0]
+          .trim()
+          .toLowerCase();
+        const safeProto = rawProto === 'http' ? 'http' : 'https';
+        const envOrigin = (process.env.APP_URL || '').trim().replace(/\/+$/, '');
+        const origin = envOrigin || (safeHost ? `${safeProto}://${safeHost}` : '');
+
+        if (origin) {
+          const html = fs
+            .readFileSync(indexHtml, 'utf8')
+            .replace(/content="\/og-image\.png"/g, `content="${origin}/og-image.png"`)
+            .replace(/"image": "\/og-image\.png"/g, `"image": "${origin}/og-image.png"`);
+          res.setHeader('Content-Type', 'text/html; charset=utf-8');
+          res.send(html);
+          return;
+        }
         res.sendFile(indexHtml);
       } else {
         res.status(404).send('Production bundle not found. Run npm run build first.');
