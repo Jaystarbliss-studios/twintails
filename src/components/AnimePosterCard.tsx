@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Star } from 'lucide-react';
 import type { Anime } from '../types/anime';
-import { getCardBadges } from '../utils/catalogLogic';
+import { formatSeasonSummary, getCardBadges } from '../utils/catalogLogic';
 
 interface AnimePosterCardProps {
   anime: Anime;
@@ -9,6 +9,7 @@ interface AnimePosterCardProps {
   onQuickPlay: (anime: Anime) => void;
   compact?: boolean;
   directWatchOnly?: boolean;
+  homepageMode?: boolean;
 }
 
 export function AnimePosterCard({
@@ -16,6 +17,7 @@ export function AnimePosterCard({
   onOpenDetails,
   compact = false,
   directWatchOnly = false,
+  homepageMode = false,
 }: AnimePosterCardProps) {
   const [imgSrc, setImgSrc] = useState(anime.posterImage || anime.fallbackPosterImage || '');
   const [imgError, setImgError] = useState(false);
@@ -26,13 +28,15 @@ export function AnimePosterCard({
   }, [anime.id, anime.posterImage, anime.fallbackPosterImage]);
 
   const badges = getCardBadges(anime);
+  const seasonLabel = formatSeasonSummary(anime);
+  const briefGenres = anime.genres.slice(0, 2).join(', ');
 
   const handleOpen = () => onOpenDetails(anime);
 
   return (
     <article
       className={`group flex flex-col shrink-0 ${
-        compact ? 'w-[114px] sm:w-[184px] lg:w-[208px]' : 'w-full'
+        compact ? 'w-[120px] sm:w-[184px] lg:w-[208px]' : 'w-full'
       }`}
     >
       <div className="relative aspect-[3/4] w-full rounded-xl overflow-hidden bg-[#12131E] border border-white/[0.08] shadow-lg transition-transform duration-200 lg:group-hover:-translate-y-1 lg:group-hover:border-madder-500/55">
@@ -83,10 +87,12 @@ export function AnimePosterCard({
               ))}
             </div>
 
-            <span className="inline-flex items-center gap-1 p-0 bg-transparent border-0 text-[10px] sm:text-[11px] font-mono tabular-nums font-semibold text-amber-300 shrink-0 drop-shadow-[0_1px_4px_rgba(0,0,0,0.95)]">
-              <Star className="w-2.5 h-2.5 sm:w-3 sm:h-3 fill-current" />
-              {anime.communityRating.toFixed(1)}
-            </span>
+            {!homepageMode && (
+              <span className="inline-flex items-center gap-1 p-0 bg-transparent border-0 text-[10px] sm:text-[11px] font-mono tabular-nums font-semibold text-amber-300 shrink-0 drop-shadow-[0_1px_4px_rgba(0,0,0,0.95)]">
+                <Star className="w-2.5 h-2.5 sm:w-3 sm:h-3 fill-current" />
+                {anime.communityRating.toFixed(1)}
+              </span>
+            )}
           </div>
         )}
       </div>
@@ -102,9 +108,18 @@ export function AnimePosterCard({
         </button>
         {!directWatchOnly && (
           <p className="text-[10px] sm:text-xs text-slate-400 font-mono tabular-nums truncate">
-            {anime.releaseYear} · {anime.type} ·{' '}
-            {anime.type === 'Movie' ? 'Film' : `${anime.episodeCount} Eps`} ·{' '}
-            {anime.hasDub ? 'Sub & Dub' : 'Sub'}
+            {homepageMode ? (
+              <>
+                {seasonLabel}
+                {briefGenres ? ` · ${briefGenres}` : ''}
+              </>
+            ) : (
+              <>
+                {anime.releaseYear} · {anime.type} ·{' '}
+                {anime.type === 'Movie' ? 'Film' : `${anime.episodeCount} Eps`} ·{' '}
+                {anime.hasDub ? 'Sub & Dub' : 'Sub'}
+              </>
+            )}
           </p>
         )}
       </div>

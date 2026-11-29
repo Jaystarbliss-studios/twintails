@@ -2,7 +2,6 @@ import React, { createContext, useCallback, useContext, useEffect, useMemo, useR
 import {
   ALL_GENRES,
   ANIME_CATALOGUE,
-  HERO_FEATURED_IDS,
 } from '../data/animeCatalog';
 import { useAuth } from './AuthContext';
 import {
@@ -33,7 +32,7 @@ import {
   type AniListMediaResult,
 } from '../utils/anilistMapper';
 import { fetchAniListJson } from '../utils/anilistClientCache';
-import { mergeCatalogWithOverrides } from '../utils/catalogLogic';
+import { buildHeroTrendingSlides, mergeCatalogWithOverrides } from '../utils/catalogLogic';
 import type { AnimeSeasonsResponse, ResolvedSeasonInfo } from '../utils/animeSeasonsResolver';
 import {
   findEpisodeByIdWithFallback,
@@ -258,12 +257,24 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
       return;
     }
 
-    const unsubWatchlist = subscribeWatchlist(firebaseUser.uid, (items) => {
-      setWatchlist(items);
-    });
-    const unsubHistory = subscribeWatchHistory(firebaseUser.uid, (items) => {
-      setWatchHistory(items);
-    });
+    const unsubWatchlist = subscribeWatchlist(
+      firebaseUser.uid,
+      (items) => {
+        setWatchlist(items);
+      },
+      () => {
+        // Non-fatal fallback when offline or transiently unreachable
+      }
+    );
+    const unsubHistory = subscribeWatchHistory(
+      firebaseUser.uid,
+      (items) => {
+        setWatchHistory(items);
+      },
+      () => {
+        // Non-fatal fallback when offline or transiently unreachable
+      }
+    );
 
     return () => {
       unsubWatchlist();
@@ -352,14 +363,10 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
     });
   }, []);
 
-  const heroFeaturedAnime = useMemo(() => {
-    const explicitlyFeatured = catalog.filter((a) => a.isFeatured);
-    if (explicitlyFeatured.length > 0) return explicitlyFeatured;
-    const fallback = HERO_FEATURED_IDS.map((id) => catalog.find((a) => a.id === id)).filter(
-      (a): a is Anime => Boolean(a)
-    );
-    return fallback.length > 0 ? fallback : catalog.slice(0, 4);
-  }, [catalog]);
+  const heroFeaturedAnime = useMemo(
+    () => buildHeroTrendingSlides(catalog, 12),
+    [catalog]
+  );
 
   const activeGenres = useMemo(() => {
     if (managedGenres && managedGenres.length > 0) {

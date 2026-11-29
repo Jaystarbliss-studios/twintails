@@ -2,11 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   DEFAULT_BROWSE_FILTERS,
+  buildHeroTrendingSlides,
   computeCommunityRatingStats,
   filterAndSortAnime,
   findAdjacentEpisodes,
   formatDuration,
   formatRemainingTime,
+  formatSeasonSummary,
   getCardBadges,
   getCatalogByDiscoverTab,
   getContinueWatchingItems,
@@ -14,6 +16,7 @@ import {
   getSearchSuggestions,
   isEpisodeCompleted,
   mergeCatalogWithOverrides,
+  pickRandomSlideIndex,
   validateAuthCredentials,
   validateReviewInput,
 } from './catalogLogic';
@@ -338,3 +341,38 @@ test('findAdjacentEpisodes resolves prev and next across episodes', () => {
   assert.equal(current?.id, 'ep-1');
   assert.equal(next?.id, 'ep-2');
 });
+
+test('formatSeasonSummary formats movies, singular, and plural seasons cleanly', () => {
+  assert.equal(formatSeasonSummary(sampleCatalog[0]), '1 Season');
+  assert.equal(formatSeasonSummary(sampleCatalog[1]), 'Movie');
+  assert.equal(
+    formatSeasonSummary({ type: 'TV Series', totalSeasons: 3, seasons: [] }),
+    '3 Seasons'
+  );
+});
+
+test('buildHeroTrendingSlides returns at least 10 unique trending/popular anime when catalog allows', () => {
+  const largeCatalog: Anime[] = Array.from({ length: 14 }, (_, idx) => ({
+    ...sampleCatalog[0],
+    id: `anime-${idx + 1}`,
+    slug: `anime-${idx + 1}`,
+    title: `Anime ${idx + 1}`,
+    popularityScore: 100 - idx,
+    isTrending: idx < 11,
+    collections: idx < 11 ? ['trending'] : ['popular'],
+  }));
+  const slides = buildHeroTrendingSlides(largeCatalog, 12);
+  assert.equal(slides.length, 12);
+  assert.equal(new Set(slides.map((s) => s.id)).size, 12);
+  assert.equal(slides[0].id, 'anime-1');
+});
+
+test('pickRandomSlideIndex avoids repeating the previous starting index on reload', () => {
+  assert.equal(pickRandomSlideIndex(0, null), 0);
+  assert.equal(pickRandomSlideIndex(1, 0), 0);
+  // Even if rng returns 0 (matching lastIndex=0), picker rotates away from lastIndex
+  const next = pickRandomSlideIndex(10, 0, () => 0);
+  assert.notEqual(next, 0);
+  assert.ok(next >= 0 && next < 10);
+});
+

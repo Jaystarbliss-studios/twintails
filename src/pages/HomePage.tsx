@@ -66,14 +66,14 @@ export function HomePage({ onNavigate }: HomePageProps) {
   const dubbedAnime = useMemo(() => getCatalogByDiscoverTab(catalog, 'dubbed'), [catalog]);
 
   return (
-    <main className="min-h-screen bg-[#07070B]">
+    <main className="min-h-screen bg-[#07070B] overflow-x-clip">
       <HeroBanner
         featured={heroFeaturedAnime}
-        onWatch={handleQuickPlay}
+        onWatch={handleOpenDetails}
         onDetails={handleOpenDetails}
       />
 
-      <div className="max-w-[1440px] mx-auto px-4 sm:px-8 space-y-6 sm:space-y-11 pt-3 sm:pt-8">
+      <div className="max-w-[1440px] mx-auto px-4 sm:px-8 space-y-6 sm:space-y-11 pt-4 sm:pt-8">
 
         {/* 1. Trending Anime */}
         <HorizontalRail
@@ -82,6 +82,7 @@ export function HomePage({ onNavigate }: HomePageProps) {
           onOpenDetails={handleOpenDetails}
           onQuickPlay={handleQuickPlay}
           onViewAll={() => onNavigate('/discover?tab=trending')}
+          homepageMode
         />
 
         {/* 2. Popular Anime */}
@@ -91,6 +92,7 @@ export function HomePage({ onNavigate }: HomePageProps) {
           onOpenDetails={handleOpenDetails}
           onQuickPlay={handleQuickPlay}
           onViewAll={() => onNavigate('/discover?tab=popular')}
+          homepageMode
         />
 
         {/* 3. Recently Added */}
@@ -100,6 +102,7 @@ export function HomePage({ onNavigate }: HomePageProps) {
           onOpenDetails={handleOpenDetails}
           onQuickPlay={handleQuickPlay}
           onViewAll={() => onNavigate('/discover?tab=latest')}
+          homepageMode
         />
 
         {/* 4. Continue Watching */}
@@ -116,6 +119,7 @@ export function HomePage({ onNavigate }: HomePageProps) {
           onOpenDetails={handleOpenDetails}
           onQuickPlay={handleQuickPlay}
           onViewAll={() => onNavigate('/discover?sort=rating')}
+          homepageMode
         />
 
         {/* 6. Top Rated Anime */}
@@ -125,6 +129,7 @@ export function HomePage({ onNavigate }: HomePageProps) {
           onOpenDetails={handleOpenDetails}
           onQuickPlay={handleQuickPlay}
           onViewAll={() => onNavigate('/discover?tab=top_rated')}
+          homepageMode
         />
 
         {/* 7. New Episodes */}
@@ -134,6 +139,7 @@ export function HomePage({ onNavigate }: HomePageProps) {
           onOpenDetails={handleOpenDetails}
           onQuickPlay={handleQuickPlay}
           onViewAll={() => onNavigate('/discover?tab=latest')}
+          homepageMode
         />
 
         {/* 8. Currently Airing */}
@@ -143,6 +149,7 @@ export function HomePage({ onNavigate }: HomePageProps) {
           onOpenDetails={handleOpenDetails}
           onQuickPlay={handleQuickPlay}
           onViewAll={() => onNavigate('/discover?status=Currently+Airing')}
+          homepageMode
         />
 
         {/* 9. Completed Anime */}
@@ -152,6 +159,7 @@ export function HomePage({ onNavigate }: HomePageProps) {
           onOpenDetails={handleOpenDetails}
           onQuickPlay={handleQuickPlay}
           onViewAll={() => onNavigate('/discover?tab=completed')}
+          homepageMode
         />
 
         {/* 10. Anime Series */}
@@ -161,6 +169,7 @@ export function HomePage({ onNavigate }: HomePageProps) {
           onOpenDetails={handleOpenDetails}
           onQuickPlay={handleQuickPlay}
           onViewAll={() => onNavigate('/series')}
+          homepageMode
         />
 
         {/* 11. Anime Movies */}
@@ -170,96 +179,107 @@ export function HomePage({ onNavigate }: HomePageProps) {
           onOpenDetails={handleOpenDetails}
           onQuickPlay={handleQuickPlay}
           onViewAll={() => onNavigate('/movies')}
+          homepageMode
         />
 
-        {/* 10. Most Watched */}
+        {/* 12. Most Watched */}
         <HorizontalRail
           title="Most Watched"
           items={mostWatchedAnime}
           onOpenDetails={handleOpenDetails}
           onQuickPlay={handleQuickPlay}
           onViewAll={() => onNavigate('/discover?tab=most_watched')}
+          homepageMode
         />
 
-        {/* 11. Action Anime */}
+        {/* 13. Action Anime */}
         <HorizontalRail
           title="Action Anime"
           items={byGenres(['Action'])}
           onOpenDetails={handleOpenDetails}
           onQuickPlay={handleQuickPlay}
           onViewAll={() => onNavigate('/discover?genre=Action')}
+          homepageMode
         />
 
-        {/* 12. Romance Anime */}
+        {/* 14. Romance Anime */}
         <HorizontalRail
           title="Romance Anime"
           items={byGenres(['Romance'])}
           onOpenDetails={handleOpenDetails}
           onQuickPlay={handleQuickPlay}
           onViewAll={() => onNavigate('/discover?genre=Romance')}
+          homepageMode
         />
 
-        {/* 13. Adventure Anime */}
+        {/* 15. Adventure Anime */}
         <HorizontalRail
           title="Adventure Anime"
           items={byGenres(['Adventure'])}
           onOpenDetails={handleOpenDetails}
           onQuickPlay={handleQuickPlay}
           onViewAll={() => onNavigate('/discover?genre=Adventure')}
+          homepageMode
         />
 
-        {/* 14. Fantasy Anime */}
+        {/* 16. Fantasy Anime */}
         <HorizontalRail
           title="Fantasy Anime"
           items={byGenres(['Fantasy', 'Supernatural'])}
           onOpenDetails={handleOpenDetails}
           onQuickPlay={handleQuickPlay}
           onViewAll={() => onNavigate('/discover?genre=Fantasy')}
+          homepageMode
         />
 
-        {/* 15. Comedy Anime */}
+        {/* 17. Comedy Anime */}
         <HorizontalRail
           title="Comedy Anime"
           items={byGenres(['Comedy'])}
           onOpenDetails={handleOpenDetails}
           onQuickPlay={handleQuickPlay}
           onViewAll={() => onNavigate('/discover?genre=Comedy')}
+          homepageMode
         />
 
-        {/* 16. Thriller and Mystery */}
+        {/* 18. Thriller and Mystery */}
         <HorizontalRail
           title="Thriller and Mystery"
           items={byGenres(['Thriller', 'Mystery'])}
           onOpenDetails={handleOpenDetails}
           onQuickPlay={handleQuickPlay}
           onViewAll={() => onNavigate('/discover?genre=Mystery')}
+          homepageMode
         />
 
-        {/* 17. Classic Anime */}
+        {/* 19. Classic Anime */}
         <HorizontalRail
           title="Classic Anime"
           items={classicAnime}
           onOpenDetails={handleOpenDetails}
           onQuickPlay={handleQuickPlay}
           onViewAll={() => onNavigate('/discover?tab=classics')}
+          homepageMode
         />
 
-        {/* 18. Hidden Gems */}
+        {/* 20. Hidden Gems */}
         <HorizontalRail
           title="Hidden Gems"
           items={hiddenGems}
           onOpenDetails={handleOpenDetails}
           onQuickPlay={handleQuickPlay}
           onViewAll={() => onNavigate('/discover?tab=hidden_gems')}
+          homepageMode
         />
 
-        {/* 19. English Dubbed Anime */}
+        {/* 21. English Dubbed Anime */}
         <HorizontalRail
           title="English Dubbed Anime"
           items={dubbedAnime}
           onOpenDetails={handleOpenDetails}
           onQuickPlay={handleQuickPlay}
           onViewAll={() => onNavigate('/discover?tab=dubbed')}
+          homepageMode
         />
       </div>
     </main>

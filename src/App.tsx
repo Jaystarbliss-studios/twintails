@@ -233,7 +233,7 @@ function AppShell() {
   };
 
   return (
-    <div className="min-h-screen bg-[#07070B] text-slate-100 flex flex-col">
+    <div className="min-h-screen bg-[#07070B] text-slate-100 flex flex-col overflow-x-clip">
       {!isReader && (
         <Navbar
           currentPath={pathname}

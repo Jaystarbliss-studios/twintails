@@ -19,11 +19,13 @@
 }
 
 @layer base {
-  html {
+  html,
+  body {
     font-family: var(--font-sans);
     background-color: #07070B;
     color: #F1F5F9;
     scroll-behavior: smooth;
+    overflow-x: clip;
   }
 
   h1, h2, h3, .font-display {
@@ -35,12 +37,14 @@
   }
 }
 
-.scrollbar-hide {
+.scrollbar-hide,
+.no-scrollbar {
   -ms-overflow-style: none;
   scrollbar-width: none;
 }
 
-.scrollbar-hide::-webkit-scrollbar {
+.scrollbar-hide::-webkit-scrollbar,
+.no-scrollbar::-webkit-scrollbar {
   display: none;
 }
 

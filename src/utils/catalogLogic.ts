@@ -518,3 +518,72 @@ export function normalizeEmbedUrl(rawUrl: string): string {
   }
 }
 
+export function formatSeasonSummary(
+  anime: Pick<Anime, 'type' | 'totalSeasons' | 'seasons'>
+): string {
+  if (anime.type === 'Movie') {
+    return 'Movie';
+  }
+  const count = Math.max(anime.totalSeasons || 0, anime.seasons?.length || 0, 1);
+  return count === 1 ? '1 Season' : `${count} Seasons`;
+}
+
+export function buildHeroTrendingSlides(catalog: Anime[], targetCount = 12): Anime[] {
+  if (catalog.length === 0) return [];
+  const limit = Math.max(10, targetCount);
+  const seen = new Set<string>();
+  const slides: Anime[] = [];
+
+  const pushUnique = (items: Anime[]) => {
+    for (const item of items) {
+      if (slides.length >= limit) break;
+      if (!seen.has(item.id)) {
+        seen.add(item.id);
+        slides.push(item);
+      }
+    }
+  };
+
+  // 1. All trending anime sorted by popularity
+  const trending = catalog
+    .filter((a) => a.isTrending || a.collections.includes('trending'))
+    .sort((a, b) => b.popularityScore - a.popularityScore);
+  pushUnique(trending);
+
+  // 2. Explicitly featured anime
+  if (slides.length < limit) {
+    const featured = catalog
+      .filter((a) => a.isFeatured)
+      .sort((a, b) => b.popularityScore - a.popularityScore);
+    pushUnique(featured);
+  }
+
+  // 3. Top popular fallback so we always guarantee at least 10 slides when catalog permits
+  if (slides.length < limit) {
+    const popular = [...catalog].sort((a, b) => b.popularityScore - a.popularityScore);
+    pushUnique(popular);
+  }
+
+  return slides;
+}
+
+export function pickRandomSlideIndex(
+  length: number,
+  lastIndex?: number | null,
+  rng: () => number = Math.random
+): number {
+  if (length <= 1) return 0;
+  const raw = Math.floor(Math.max(0, Math.min(0.9999999, rng())) * length);
+  if (
+    typeof lastIndex === 'number' &&
+    Number.isInteger(lastIndex) &&
+    lastIndex >= 0 &&
+    lastIndex < length &&
+    raw === lastIndex
+  ) {
+    // Pick uniformly among the remaining length - 1 slides so consecutive reloads never repeat
+    const offset = 1 + Math.floor(Math.max(0, Math.min(0.9999999, rng())) * (length - 1));
+    return (lastIndex + offset) % length;
+  }
+  return raw;
+}

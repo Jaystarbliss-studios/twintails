@@ -283,11 +283,14 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
 
   useEffect(() => {
     if (!isAdmin) return;
-    const unsubReviews = subscribeAllReviews((list) => setAllReviews(list));
-    const unsubMangaReviews = subscribeAllMangaReviews((list) => setAllMangaReviews(list));
-    const unsubUsers = subscribeAllUsers((list) => setUsersList(list));
-    const unsubAdmins = subscribeAdminRegistry((uids) => setAdminUids(uids));
-    const unsubAdminEmails = subscribeAdminEmails((list) => setAdminEmails(list));
+    const ignoreError = () => {
+      // Non-fatal fallback on transient offline/network errors
+    };
+    const unsubReviews = subscribeAllReviews((list) => setAllReviews(list), ignoreError);
+    const unsubMangaReviews = subscribeAllMangaReviews((list) => setAllMangaReviews(list), ignoreError);
+    const unsubUsers = subscribeAllUsers((list) => setUsersList(list), ignoreError);
+    const unsubAdmins = subscribeAdminRegistry((uids) => setAdminUids(uids), ignoreError);
+    const unsubAdminEmails = subscribeAdminEmails((list) => setAdminEmails(list), ignoreError);
     return () => {
       unsubReviews();
       unsubMangaReviews();

@@ -165,9 +165,15 @@ export function MangaDetailPage({ slug, onNavigate }: MangaDetailPageProps) {
 
   useEffect(() => {
     if (!manga || !isOnline) return;
-    const unsub = subscribeMangaReviews(manga.id, (items) => {
-      setReviews(items);
-    });
+    const unsub = subscribeMangaReviews(
+      manga.id,
+      (items) => {
+        setReviews(items);
+      },
+      () => {
+        // Non-fatal fallback on transient offline/network errors
+      }
+    );
     return () => unsub();
   }, [manga, isOnline]);
 

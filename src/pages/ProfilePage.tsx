@@ -76,7 +76,13 @@ export function ProfilePage({ onNavigate }: ProfilePageProps) {
 
   useEffect(() => {
     if (!firebaseUser) return;
-    const unsub = subscribeUserReviews(firebaseUser.uid, (items) => setUserReviews(items));
+    const unsub = subscribeUserReviews(
+      firebaseUser.uid,
+      (items) => setUserReviews(items),
+      () => {
+        // Non-fatal fallback on transient offline/network errors
+      }
+    );
     return () => unsub();
   }, [firebaseUser]);
 
