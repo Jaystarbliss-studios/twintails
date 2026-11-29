@@ -3,9 +3,11 @@ import {
   ArrowDown,
   ArrowLeft,
   BookOpen,
+  Check,
   ChevronLeft,
   ChevronRight,
   Columns2,
+  Download,
   Home,
   Loader2,
   Maximize2,
@@ -19,8 +21,9 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import { useManga } from '../context/MangaContext';
+import { useOffline } from '../context/OfflineContext';
 import { READER_SHORTCUT_EVENT } from '../hooks/useKeyboardShortcuts';
-import type { MangaChapter, MangaPage, ReaderMode } from '../types/manga';
+import type { Manga, MangaChapter, MangaPage, ReaderMode } from '../types/manga';
 import {
   findAdjacentChapters,
   getPageStepNavigation,
@@ -40,6 +43,7 @@ import {
   shouldPreloadNextChapter,
   warmPageImages,
 } from '../utils/mangaReaderLoader';
+import { buildOfflineChapterKey } from '../utils/offlineManifestLogic';
 
 interface MangaReaderPageProps {
   mangaSlug: string;
@@ -222,7 +226,67 @@ export function MangaReaderPage({ mangaSlug, chapterId, onNavigate }: MangaReade
     getProgressForManga,
   } = useManga();
 
-  const manga = getMangaBySlug(mangaSlug);
+  const {
+    isOnline,
+    isInstalled,
+    requirePWAForOffline,
+    offlineChapters,
+    getSavedChapter,
+    getActiveDownload,
+    saveChapterOffline,
+    cancelOfflineDownload,
+  } = useOffline();
+
+  const catalogManga = getMangaBySlug(mangaSlug);
+
+  // Synthesize offline fallback Manga from locally cached IndexedDB chapters so AniList titles work completely offline
+  const offlineFallbackManga = useMemo<Manga | undefined>(() => {
+    if (catalogManga) return undefined;
+    const saved = offlineChapters
+      .filter((c) => c.mangaSlug === mangaSlug)
+      .sort((a, b) => a.chapterNumber - b.chapterNumber);
+    if (saved.length === 0) return undefined;
+    const first = saved[0];
+    const latest = saved[saved.length - 1];
+    return {
+      id: first.mangaId,
+      slug: first.mangaSlug,
+      title: first.mangaTitle,
+      alternativeTitle: '',
+      author: 'Saved Offline',
+      artist: 'Saved Offline',
+      synopsis: 'Saved locally on this device for offline reading.',
+      coverImage: first.coverImage || '',
+      bannerImage: first.coverImage || '',
+      genres: [],
+      demographic: 'Shonen',
+      publicationStatus: 'Ongoing',
+      releaseYear: new Date(first.downloadedAt).getFullYear(),
+      totalChapters: saved.length,
+      latestChapterNumber: latest.chapterNumber,
+      latestChapterTitle: latest.chapterTitle,
+      communityRating: 0,
+      ratingCount: 0,
+      popularityScore: 0,
+      readCount: 0,
+      collections: [],
+      similarMangaIds: [],
+      chapters: saved.map((c) => ({
+        id: c.chapterId,
+        mangaId: c.mangaId,
+        chapterNumber: c.chapterNumber,
+        title: c.chapterTitle,
+        releaseDate: '',
+        pageCount: c.pageCount,
+        sourceType: 'pages',
+        licenseNote: '',
+        isPublished: true,
+        pages: [],
+      })),
+    };
+  }, [catalogManga, offlineChapters, mangaSlug]);
+
+  const manga = catalogManga || offlineFallbackManga;
 
   const parsedFallbackChapterNum = useMemo(() => {
     const m = chapterId.match(/(?:^|[-_])ch[-_]?(\d+(?:\.\d+)?)$/i);
@@ -257,10 +321,23 @@ export function MangaReaderPage({ mangaSlug, chapterId, onNavigate }: MangaReade
   const appendingChapterIdsRef = useRef<Set<string>>(new Set());
   const touchStartRef = useRef<{ x: number; y: number; time: number } | null>(null);
   const lastSwipeAtRef = useRef<number>(0);
+  const offlineGatePromptedRef = useRef<boolean>(false);
 
-  // Load manga metadata if accessed directly via URL
+  // Enforce PWA install gate when opening a chapter for offline reading without the installed app
   useEffect(() => {
-    if (manga) {
+    const wantsOffline =
+      !isOnline || new URLSearchParams(window.location.search).get('offline') === '1';
+    if (wantsOffline && !isInstalled && !offlineGatePromptedRef.current) {
+      offlineGatePromptedRef.current = true;
+      requirePWAForOffline(
+        'Install the TwinTails app to read downloaded manga chapters offline inside the platform.'
+      );
+    }
+  }, [isOnline, isInstalled, requirePWAForOffline]);
+
+  // Load manga metadata if accessed directly via URL (skip when offline)
+  useEffect(() => {
+    if (catalogManga || !isOnline) {
       setLoadingExternal(false);
       return;
     }
@@ -272,13 +349,13 @@ export function MangaReaderPage({ mangaSlug, chapterId, onNavigate }: MangaReade
     return () => {
       cancelled = true;
     };
-  }, [mangaSlug, manga, fetchOrGetMangaBySlug]);
+  }, [mangaSlug, catalogManga, isOnline, fetchOrGetMangaBySlug]);
 
-  // Silently hydrate full chapter list so Prev/Next, chapter dropdown, and continuous scroll are always populated
+  // Silently hydrate full chapter list when online so Prev/Next, chapter dropdown, and continuous scroll are always populated
   useEffect(() => {
-    if (!manga) return;
+    if (!manga || !isOnline) return;
     void loadLiveChapters(manga);
-  }, [manga?.id, manga?.title, loadLiveChapters]);
+  }, [manga?.id, manga?.title, isOnline, loadLiveChapters]);
 
   // Build synthetic fallback chapter metadata while live chapters hydrate or on deep-link reload
   const routeChapter: MangaChapter | undefined = useMemo(() => {
@@ -754,10 +831,10 @@ export function MangaReaderPage({ mangaSlug, chapterId, onNavigate }: MangaReade
     }
   }, [manga, routeChapter, matchedRouteChapter?.id, totalPages, getProgressForManga, expandChapterWindow]);
 
-  // Record reading progress as chapter/page changes
+  // Record reading progress as chapter/page changes (skip Firestore writes when offline to avoid stressing quota)
   const lastRecordedPageRef = useRef<string>('');
   useEffect(() => {
-    if (!manga || !activeChapter || totalPages === 0) return;
+    if (!manga || !activeChapter || totalPages === 0 || !isOnline) return;
     const recordKey = `${manga.id}__${activeChapter.id}__${currentPage}`;
     if (lastRecordedPageRef.current === recordKey) return;
     lastRecordedPageRef.current = recordKey;
@@ -772,7 +849,7 @@ export function MangaReaderPage({ mangaSlug, chapterId, onNavigate }: MangaReade
       totalPages,
       chapterCompleted: isCompleted,
     });
-  }, [currentPage, manga, activeChapter, totalPages, recordReadingProgress]);
+  }, [currentPage, manga, activeChapter, totalPages, isOnline, recordReadingProgress]);
 
   // Navigate to a specific chapter, even if it matches the original route chapterId after continuous scrolling
   const jumpToChapter = useCallback(
@@ -964,6 +1041,10 @@ export function MangaReaderPage({ mangaSlug, chapterId, onNavigate }: MangaReade
   const isLightTheme = readerSettings.theme === 'light';
   const themeClass = isLightTheme ? 'bg-[#F8FAFC] text-slate-900' : 'bg-[#07070B] text-slate-100';
 
+  const activeChapterKey = buildOfflineChapterKey(manga.slug, activeChapter.id);
+  const savedActiveChapter = getSavedChapter(manga.slug, activeChapter.id);
+  const activeChapterDownload = getActiveDownload(activeChapterKey);
+
   // Next chapter after the final chapter currently in the continuous scroll stream
   const lastStreamEntry = streamChapters[streamChapters.length - 1];
   const upcomingStreamChapter =
@@ -1116,6 +1197,68 @@ export function MangaReaderPage({ mangaSlug, chapterId, onNavigate }: MangaReade
                 </button>
               )}
             </div>
+
+            {/* Save Chapter Offline Button */}
+            <button
+              type="button"
+              onClick={() => {
+                if (activeChapterDownload) {
+                  cancelOfflineDownload(activeChapterKey);
+                  return;
+                }
+                if (savedActiveChapter) {
+                  onNavigate('/downloads');
+                  return;
+                }
+                void saveChapterOffline({
+                  manga,
+                  chapter: activeChapter,
+                  existingPages: activePages.length > 0 ? activePages : undefined,
+                });
+              }}
+              className={`inline-flex items-center gap-1 p-1.5 bg-transparent border-0 text-xs font-medium transition-colors cursor-pointer ${
+                activeChapterDownload
+                  ? 'text-madder-400'
+                  : savedActiveChapter
+                    ? 'text-emerald-400 hover:text-emerald-300'
+                    : isLightTheme
+                      ? 'text-slate-600 hover:text-slate-900'
+                      : 'text-slate-300 hover:text-white'
+              }`}
+              aria-label={
+                activeChapterDownload
+                  ? `Cancel saving Chapter ${activeChapter.chapterNumber}`
+                  : savedActiveChapter
+                    ? `Chapter ${activeChapter.chapterNumber} saved offline`
+                    : `Save Chapter ${activeChapter.chapterNumber} offline`
+              }
+              title={
+                activeChapterDownload
+                  ? `Saving offline (${activeChapterDownload.progress}%) — click to cancel`
+                  : savedActiveChapter
+                    ? 'Saved offline — open Downloads'
+                    : 'Save chapter for offline reading'
+              }
+            >
+              {activeChapterDownload ? (
+                <>
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  <span className="font-mono text-[11px] tabular-nums">
+                    {activeChapterDownload.progress}%
+                  </span>
+                </>
+              ) : savedActiveChapter ? (
+                <>
+                  <Check className="w-4 h-4" />
+                  <span className="hidden md:inline text-[11px]">Saved</span>
+                </>
+              ) : (
+                <>
+                  <Download className="w-4 h-4" />
+                  <span className="hidden md:inline text-[11px]">Save</span>
+                </>
+              )}
+            </button>
 
             {/* Settings Button */}
             <button

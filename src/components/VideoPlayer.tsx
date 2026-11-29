@@ -15,6 +15,13 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-react';
+import {
+  createIndexedDBHlsLoaderClass,
+  getOfflineEpisode,
+  getOfflineVideoSegment,
+  type OfflineEpisodeRecord,
+} from '../lib/offlineStorage';
+import { IDB_MANIFEST_URI } from '../utils/offlineManifestLogic';
 
 export interface VideoSourceOption {
   url: string;
@@ -50,6 +57,7 @@ export interface QualityLevelOption {
 }
 
 export interface VideoPlayerProps {
+  animeSlug?: string;
   animeTitle: string;
   anilistId?: number;
   seasonNumber?: number;
@@ -120,6 +128,7 @@ function matchSubtitleIndex(
 }
 
 export function VideoPlayer({
+  animeSlug,
   animeTitle,
   anilistId,
   seasonNumber = 1,
@@ -173,6 +182,10 @@ export function VideoPlayer({
   const [loadingStream, setLoadingStream] = useState(true);
   const [playerError, setPlayerError] = useState<string | null>(null);
   const [streamData, setStreamData] = useState<StreamApiResponse | null>(null);
+  const [offlineRecord, setOfflineRecord] = useState<OfflineEpisodeRecord | null>(null);
+  const [offlineSubtitleUrls, setOfflineSubtitleUrls] = useState<
+    Array<{ id: string; lang: string; src: string }>
+  >([]);
   const [sourceIndex, setSourceIndex] = useState(0);
 
   const [qualityOptions, setQualityOptions] = useState<QualityLevelOption[]>([]);
@@ -196,51 +209,110 @@ export function VideoPlayer({
     onSubtitleCueChange?.('');
   }, [animeTitle, episodeId, seasonNumber, episodeNumber, audioTrack]);
 
-  // Fetch stream metadata silently in the background
+  // Fetch stream metadata silently — preferring local IndexedDB cache when saved offline
   useEffect(() => {
     const controller = new AbortController();
+    let cancelled = false;
     setLoadingStream(true);
     setPlayerError(null);
+    setOfflineRecord(null);
     setQualityOptions([]);
     setSelectedQualityIndex(-1);
     onQualityLevelsChangeRef.current?.([]);
 
-    const params = new URLSearchParams({
-      title: animeTitle,
-      season: String(seasonNumber),
-      episode: String(episodeNumber),
-      audio: audioTrack,
-    });
-    if (anilistId) params.set('anilistId', String(anilistId));
-    if (excludedProviders.length > 0) {
-      params.set('exclude', excludedProviders.join(','));
-    }
+    const run = async () => {
+      // 1) Check browser-local IndexedDB cache first (zero network & zero Firestore calls)
+      if (animeSlug) {
+        try {
+          const saved = await getOfflineEpisode(animeSlug, episodeId, audioTrack);
+          if (!cancelled && saved) {
+            setOfflineRecord(saved);
+            setStreamData(null);
+            setLocalSubtitleIndex(saved.subtitles?.length ? 0 : -1);
+            return;
+          }
+        } catch {
+          // Fall through to online streaming
+        }
+      }
 
-    fetch(`/api/stream?${params.toString()}`, { signal: controller.signal })
-      .then(async (res) => {
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        if (!cancelled) {
+          setStreamData(null);
+          setPlayerError(
+            'You are offline and this episode has not been saved to this device yet.'
+          );
+          setLoadingStream(false);
+        }
+        return;
+      }
+
+      // 2) Online multi-provider streaming
+      const params = new URLSearchParams({
+        title: animeTitle,
+        season: String(seasonNumber),
+        episode: String(episodeNumber),
+        audio: audioTrack,
+      });
+      if (anilistId) params.set('anilistId', String(anilistId));
+      if (excludedProviders.length > 0) {
+        params.set('exclude', excludedProviders.join(','));
+      }
+
+      try {
+        const res = await fetch(`/api/stream?${params.toString()}`, { signal: controller.signal });
         const data = (await res.json()) as StreamApiResponse;
         if (!res.ok || !data.sources || data.sources.length === 0) {
           throw new Error('Unable to load video right now.');
         }
-        return data;
-      })
-      .then((data) => {
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted || cancelled) return;
         setStreamData(data);
         setSourceIndex(0);
         setLocalSubtitleIndex(data.subtitles?.length ? 0 : -1);
-      })
-      .catch(() => {
-        if (controller.signal.aborted) return;
+      } catch {
+        if (controller.signal.aborted || cancelled) return;
         setStreamData(null);
         setPlayerError('Video playback is temporarily unavailable. Please try again.');
         setLoadingStream(false);
-      });
+      }
+    };
+
+    void run();
 
     return () => {
+      cancelled = true;
       controller.abort();
     };
-  }, [animeTitle, anilistId, seasonNumber, episodeNumber, audioTrack, excludedProviders, reloadNonce]);
+  }, [
+    animeSlug,
+    animeTitle,
+    anilistId,
+    seasonNumber,
+    episodeNumber,
+    episodeId,
+    audioTrack,
+    excludedProviders,
+    reloadNonce,
+  ]);
+
+  // Create and revoke local Blob URLs for cached offline subtitles
+  useEffect(() => {
+    if (!offlineRecord?.subtitles?.length) {
+      setOfflineSubtitleUrls([]);
+      return;
+    }
+    const created = offlineRecord.subtitles.map((sub, idx) => ({
+      id: `offline-${sub.lang}-${idx}`,
+      lang: sub.lang,
+      src: URL.createObjectURL(new Blob([sub.vttText], { type: 'text/vtt' })),
+    }));
+    setOfflineSubtitleUrls(created);
+    return () => {
+      for (const item of created) {
+        URL.revokeObjectURL(item.src);
+      }
+    };
+  }, [offlineRecord]);
 
   const activeSource = useMemo(() => {
     if (!streamData?.sources?.length) return null;
@@ -253,6 +325,7 @@ export function VideoPlayer({
   }, [activeSource, streamData]);
 
   const proxiedSubtitles = useMemo(() => {
+    if (offlineRecord) return offlineSubtitleUrls;
     if (!streamData?.subtitles?.length) return [];
     const referer = streamData.headers?.Referer;
     return streamData.subtitles.map((sub, idx) => ({
@@ -260,7 +333,7 @@ export function VideoPlayer({
       lang: sub.lang,
       src: buildProxiedUrl(sub.url, referer),
     }));
-  }, [streamData]);
+  }, [offlineRecord, offlineSubtitleUrls, streamData]);
 
   const triggerSilentFailover = useCallback(() => {
     if (streamData && sourceIndex + 1 < streamData.sources.length) {
@@ -282,10 +355,130 @@ export function VideoPlayer({
     setPlayerError('Video playback is temporarily unavailable. Please try again.');
   }, [streamData, sourceIndex]);
 
-  // Attach hls.js or native playback
+  // Attach offline IndexedDB playback (HLS segments or direct MP4) when offlineRecord is loaded
   useEffect(() => {
     const video = localVideoRef.current;
-    if (!video || !proxiedStreamUrl || !activeSource) {
+    if (!video || !offlineRecord) return;
+
+    if (hlsRef.current) {
+      hlsRef.current.destroy();
+      hlsRef.current = null;
+    }
+
+    setPlayerError(null);
+    setLoadingStream(true);
+
+    const applyInitialPosition = () => {
+      const targetPos = initialPositionRef.current;
+      if (
+        initialSeekDoneRef.current !== episodeId &&
+        targetPos > 1 &&
+        Number.isFinite(video.duration) &&
+        targetPos < video.duration - 1
+      ) {
+        video.currentTime = targetPos;
+      }
+      initialSeekDoneRef.current = episodeId;
+    };
+
+    if (offlineRecord.isHls && Hls.isSupported()) {
+      const OfflineLoader = createIndexedDBHlsLoaderClass(offlineRecord);
+      const hls = new Hls({
+        loader: OfflineLoader as any,
+        enableWorker: false,
+        lowLatencyMode: false,
+        startFragPrefetch: true,
+        backBufferLength: 60,
+        maxBufferLength: 45,
+        maxMaxBufferLength: 90,
+        nudgeMaxRetry: 5,
+      });
+      hlsRef.current = hls;
+
+      hls.on(Hls.Events.MANIFEST_PARSED, () => {
+        setLoadingStream(false);
+        const label = offlineRecord.quality || 'Offline';
+        const height = Number(label.replace(/[^0-9]/g, '')) || 720;
+        const offlineOpts: QualityLevelOption[] = [{ label, levelIndex: 0, height }];
+        setQualityOptions(offlineOpts);
+        onQualityLevelsChangeRef.current?.(offlineOpts);
+        applyInitialPosition();
+      });
+
+      hls.on(Hls.Events.ERROR, (_evt, data) => {
+        if (!data.fatal) return;
+        if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+          hls.recoverMediaError();
+          return;
+        }
+        hls.destroy();
+        if (hlsRef.current === hls) hlsRef.current = null;
+        setLoadingStream(false);
+        setPlayerError('Could not play this cached offline episode. Try re-downloading it.');
+      });
+
+      hls.loadSource(IDB_MANIFEST_URI);
+      hls.attachMedia(video);
+
+      return () => {
+        hls.destroy();
+        if (hlsRef.current === hls) hlsRef.current = null;
+      };
+    }
+
+    let cancelled = false;
+    let objectUrl: string | null = null;
+
+    const loadDirectOffline = async () => {
+      try {
+        const seg = await getOfflineVideoSegment(offlineRecord.id, 'direct', 0);
+        if (cancelled) return;
+        if (!seg) {
+          setLoadingStream(false);
+          setPlayerError('Cached offline video data is missing. Please re-download.');
+          return;
+        }
+        const blob = new Blob([seg.data], {
+          type: offlineRecord.directMimeType || seg.mimeType || 'video/mp4',
+        });
+        objectUrl = URL.createObjectURL(blob);
+        video.src = objectUrl;
+        video.load();
+      } catch {
+        if (!cancelled) {
+          setLoadingStream(false);
+          setPlayerError('Unable to read cached video from device storage.');
+        }
+      }
+    };
+
+    const onReady = () => {
+      setLoadingStream(false);
+      applyInitialPosition();
+    };
+    const onErr = () => {
+      setLoadingStream(false);
+      setPlayerError('Unable to play cached offline video in this browser.');
+    };
+
+    video.addEventListener('loadedmetadata', onReady);
+    video.addEventListener('error', onErr);
+    void loadDirectOffline();
+
+    return () => {
+      cancelled = true;
+      video.removeEventListener('loadedmetadata', onReady);
+      video.removeEventListener('error', onErr);
+      video.removeAttribute('src');
+      video.load();
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [offlineRecord, episodeId]);
+
+  // Attach online hls.js or native playback
+  useEffect(() => {
+    const video = localVideoRef.current;
+    if (offlineRecord || !video || !proxiedStreamUrl || !activeSource) {
       return;
     }
 
@@ -426,7 +619,7 @@ export function VideoPlayer({
       video.removeAttribute('src');
       video.load();
     };
-  }, [proxiedStreamUrl, activeSource, episodeId, triggerSilentFailover]);
+  }, [offlineRecord, proxiedStreamUrl, activeSource, episodeId, triggerSilentFailover]);
 
   // Sync preferredQuality changes from parent or custom selector
   useEffect(() => {

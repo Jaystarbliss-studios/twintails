@@ -7,6 +7,7 @@ import {
   Calendar,
   Check,
   ChevronRight,
+  Download,
   Heart,
   Loader2,
   MessageSquare,
@@ -19,15 +20,17 @@ import {
 import { useManga } from '../context/MangaContext';
 import { useLibrary } from '../context/LibraryContext';
 import { useAuth } from '../context/AuthContext';
+import { useOffline } from '../context/OfflineContext';
 import { MangaPosterCard } from '../components/MangaPosterCard';
 import { subscribeMangaReviews } from '../lib/mangaFirestoreService';
-import type { MangaChapter, MangaLibraryStatus, MangaReview } from '../types/manga';
+import type { Manga, MangaChapter, MangaLibraryStatus, MangaReview } from '../types/manga';
 import {
   computeMangaRatingStats,
   formatReadCount,
   sortChapters,
 } from '../utils/mangaLogic';
 import { validateReviewInput } from '../utils/catalogLogic';
+import { buildOfflineChapterKey } from '../utils/offlineManifestLogic';
 
 interface MangaDetailPageProps {
   slug: string;
@@ -52,12 +55,68 @@ export function MangaDetailPage({ slug, onNavigate }: MangaDetailPageProps) {
   } = useManga();
   const { allKnownAnime, getAnimeBySlug, fetchOrGetAnimeBySlug, notify } = useLibrary();
   const { firebaseUser } = useAuth();
+  const {
+    isOnline,
+    offlineChapters,
+    getSavedChapter,
+    getActiveDownload,
+    saveChapterOffline,
+    cancelOfflineDownload,
+  } = useOffline();
 
   const [loadingExternal, setLoadingExternal] = useState(false);
-  const manga = getMangaBySlug(slug);
+  const catalogManga = getMangaBySlug(slug);
+
+  const offlineFallbackManga = useMemo<Manga | undefined>(() => {
+    if (catalogManga) return undefined;
+    const saved = offlineChapters
+      .filter((c) => c.mangaSlug === slug)
+      .sort((a, b) => a.chapterNumber - b.chapterNumber);
+    if (saved.length === 0) return undefined;
+    const first = saved[0];
+    const latest = saved[saved.length - 1];
+    return {
+      id: first.mangaId,
+      slug: first.mangaSlug,
+      title: first.mangaTitle,
+      alternativeTitle: '',
+      author: 'Saved Offline',
+      artist: 'Saved Offline',
+      synopsis: 'Saved locally on this device for offline reading.',
+      coverImage: first.coverImage || '',
+      bannerImage: first.coverImage || '',
+      genres: [],
+      demographic: 'Shonen',
+      publicationStatus: 'Ongoing',
+      releaseYear: new Date(first.downloadedAt).getFullYear(),
+      totalChapters: saved.length,
+      latestChapterNumber: latest.chapterNumber,
+      latestChapterTitle: latest.chapterTitle,
+      communityRating: 0,
+      ratingCount: 0,
+      popularityScore: 0,
+      readCount: 0,
+      collections: [],
+      similarMangaIds: [],
+      chapters: saved.map((c) => ({
+        id: c.chapterId,
+        mangaId: c.mangaId,
+        chapterNumber: c.chapterNumber,
+        title: c.chapterTitle,
+        releaseDate: '',
+        pageCount: c.pageCount,
+        sourceType: 'pages',
+        licenseNote: '',
+        isPublished: true,
+        pages: [],
+      })),
+    };
+  }, [catalogManga, offlineChapters, slug]);
+
+  const manga = catalogManga || offlineFallbackManga;
 
   useEffect(() => {
-    if (manga) {
+    if (catalogManga || !isOnline) {
       setLoadingExternal(false);
       return;
     }
@@ -69,21 +128,22 @@ export function MangaDetailPage({ slug, onNavigate }: MangaDetailPageProps) {
     return () => {
       cancelled = true;
     };
-  }, [slug, manga, fetchOrGetMangaBySlug]);
+  }, [slug, catalogManga, isOnline, fetchOrGetMangaBySlug]);
 
   useEffect(() => {
+    if (!isOnline) return;
     if (manga?.linkedAnimeSlug && !getAnimeBySlug(manga.linkedAnimeSlug)) {
       void fetchOrGetAnimeBySlug(manga.linkedAnimeSlug);
     }
-  }, [manga?.linkedAnimeSlug, getAnimeBySlug, fetchOrGetAnimeBySlug]);
+  }, [isOnline, manga?.linkedAnimeSlug, getAnimeBySlug, fetchOrGetAnimeBySlug]);
 
-  // Silently fetch full readable chapters in the background
+  // Silently fetch full readable chapters in the background when online
   useEffect(() => {
-    if (!manga) return;
+    if (!manga || !isOnline) return;
     void loadLiveChapters(manga);
-  }, [manga?.id, manga?.title, loadLiveChapters]);
+  }, [manga?.id, manga?.title, isOnline, loadLiveChapters]);
 
-  const loadingChapters = manga ? isLoadingLiveChapters(manga.id) : false;
+  const loadingChapters = manga && isOnline ? isLoadingLiveChapters(manga.id) : false;
 
   const [coverSrc, setCoverSrc] = useState(manga?.coverImage || '');
   const [bannerSrc, setBannerSrc] = useState(manga?.bannerImage || '');
@@ -104,12 +164,12 @@ export function MangaDetailPage({ slug, onNavigate }: MangaDetailPageProps) {
   }, [manga]);
 
   useEffect(() => {
-    if (!manga) return;
+    if (!manga || !isOnline) return;
     const unsub = subscribeMangaReviews(manga.id, (items) => {
       setReviews(items);
     });
     return () => unsub();
-  }, [manga]);
+  }, [manga, isOnline]);
 
   const libraryEntry = manga ? getLibraryEntry(manga.id) : undefined;
   const progress = manga ? getProgressForManga(manga.id) : undefined;
@@ -519,6 +579,9 @@ export function MangaDetailPage({ slug, onNavigate }: MangaDetailPageProps) {
               {filteredChapters.map((ch) => {
                 const isRead = completedChapterSet.has(ch.id);
                 const isCurrent = progress?.chapterId === ch.id;
+                const chapterKey = buildOfflineChapterKey(manga.slug, ch.id);
+                const savedOffline = getSavedChapter(manga.slug, ch.id);
+                const activeDownload = getActiveDownload(chapterKey);
 
                 return (
                   <div
@@ -559,11 +622,65 @@ export function MangaDetailPage({ slug, onNavigate }: MangaDetailPageProps) {
                       </div>
                     </div>
 
-                    <div className="flex items-center gap-3 shrink-0 ml-3">
+                    <div className="flex items-center gap-3 sm:gap-4 shrink-0 ml-3">
                       <span className="hidden sm:inline-flex items-center gap-1 text-xs text-slate-500 font-mono tabular-nums">
                         <Calendar className="w-3 h-3" />
                         {ch.releaseDate}
                       </span>
+
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          if (activeDownload) {
+                            cancelOfflineDownload(chapterKey);
+                            return;
+                          }
+                          if (savedOffline) {
+                            onNavigate('/downloads');
+                            return;
+                          }
+                          void saveChapterOffline({ manga, chapter: ch });
+                        }}
+                        title={
+                          activeDownload
+                            ? `Saving Chapter ${ch.chapterNumber} (${activeDownload.progress}%) — click to cancel`
+                            : savedOffline
+                              ? `Chapter ${ch.chapterNumber} saved offline`
+                              : `Save Chapter ${ch.chapterNumber} offline`
+                        }
+                        aria-label={
+                          activeDownload
+                            ? `Cancel saving Chapter ${ch.chapterNumber}`
+                            : savedOffline
+                              ? `Chapter ${ch.chapterNumber} saved offline`
+                              : `Save Chapter ${ch.chapterNumber} offline`
+                        }
+                        className={`inline-flex items-center gap-1 p-0 bg-transparent border-0 text-xs font-medium transition-colors cursor-pointer ${
+                          activeDownload
+                            ? 'text-madder-300'
+                            : savedOffline
+                              ? 'text-emerald-400 hover:text-emerald-300'
+                              : 'text-slate-400 hover:text-white'
+                        }`}
+                      >
+                        {activeDownload ? (
+                          <>
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            <span className="font-mono tabular-nums">{activeDownload.progress}%</span>
+                          </>
+                        ) : savedOffline ? (
+                          <>
+                            <Check className="w-3.5 h-3.5" />
+                            <span className="hidden sm:inline">Saved</span>
+                          </>
+                        ) : (
+                          <>
+                            <Download className="w-3.5 h-3.5" />
+                            <span className="hidden sm:inline">Save</span>
+                          </>
+                        )}
+                      </button>
 
                       <span className="text-xs font-semibold text-madder-400 group-hover:text-madder-300 transition-colors flex items-center gap-1">
                         <span>Read</span>

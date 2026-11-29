@@ -24,9 +24,11 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useLibrary } from '../context/LibraryContext';
+import { useOffline } from '../context/OfflineContext';
 import { VideoPlayer, type QualityLevelOption } from '../components/VideoPlayer';
 import { WatchPartyPanel, type PartyConnectionStatus } from '../components/WatchPartyPanel';
 import { downloadEpisodeVideo } from '../utils/episodeDownloader';
+import { buildOfflineEpisodeKey } from '../utils/offlineManifestLogic';
 import {
   getWatchPartyFromFirestore,
   postWatchPartyMessageToFirestore,
@@ -35,9 +37,12 @@ import {
   syncWatchPartyRoomToFirestore,
 } from '../lib/firestoreService';
 import type {
+  Anime,
   AudioTrack,
+  Episode,
   EpisodeStreamSources,
   PartyChatMessage,
+  Season,
   SubtitleLang,
   VideoQuality,
   WatchPartyState,
@@ -81,16 +86,115 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
     saveVideoSourceOverride,
     notify,
   } = useLibrary();
+  const {
+    isOnline,
+    isInstalled,
+    requirePWAForOffline,
+    offlineEpisodes,
+    getSavedEpisode,
+    getActiveDownload,
+    saveEpisodeOffline,
+    cancelOfflineDownload,
+  } = useOffline();
 
   const [loadingExternal, setLoadingExternal] = useState(false);
   const [providerConfigured, setProviderConfigured] = useState(false);
   const [resolvedProviderSource, setResolvedProviderSource] =
     useState<EpisodeStreamSources | null>(null);
 
-  const anime = useMemo(() => getAnimeBySlug(slug), [getAnimeBySlug, slug]);
+  const savedOfflineForRoute = useMemo(
+    () => getSavedEpisode(slug, episodeId),
+    [getSavedEpisode, slug, episodeId]
+  );
+
+  const catalogAnime = useMemo(() => getAnimeBySlug(slug), [getAnimeBySlug, slug]);
+
+  // Synthesize strictly-typed Anime object from IndexedDB when watching a saved AniList title offline
+  const anime = useMemo<Anime | undefined>(() => {
+    if (catalogAnime) return catalogAnime;
+    const savedForSlug = offlineEpisodes.filter((e) => e.animeSlug === slug);
+    const primary = savedOfflineForRoute || savedForSlug[0];
+    if (!primary) return undefined;
+
+    const seasonMap = new Map<number, Episode[]>();
+    const list = savedForSlug.length > 0 ? savedForSlug : [primary];
+    for (const rec of list) {
+      const ep: Episode = {
+        id: rec.episodeId,
+        seasonNumber: rec.seasonNumber,
+        episodeNumber: rec.episodeNumber,
+        title: rec.episodeTitle || `Episode ${rec.episodeNumber}`,
+        description: 'Saved locally on this device for offline viewing.',
+        durationSeconds: 1440,
+        thumbnail: rec.posterImage,
+        airedDate: '',
+        sources: {
+          sourceType: 'unavailable',
+          url1080p: '',
+          url720p: '',
+          url480p: '',
+          embedUrl: '',
+          licenseNote: 'Offline local cache',
+        },
+        subtitles: [],
+      };
+      const existing = seasonMap.get(rec.seasonNumber) || [];
+      if (!existing.some((x) => x.id === ep.id)) {
+        existing.push(ep);
+        seasonMap.set(rec.seasonNumber, existing);
+      }
+    }
+
+    const seasons: Season[] = Array.from(seasonMap.entries())
+      .sort(([a], [b]) => a - b)
+      .map(([seasonNumber, episodes]) => ({
+        seasonNumber,
+        title: `Season ${seasonNumber}`,
+        episodes: episodes.sort((a, b) => a.episodeNumber - b.episodeNumber),
+      }));
+
+    return {
+      id: primary.animeId,
+      slug: primary.animeSlug,
+      title: primary.animeTitle,
+      alternativeTitle: '',
+      synopsis: 'Saved locally on this device for offline viewing.',
+      genres: [],
+      releaseYear: new Date(primary.downloadedAt).getFullYear(),
+      studio: 'Saved Offline',
+      director: '',
+      communityRating: 0,
+      ratingCount: 0,
+      popularityScore: 0,
+      totalSeasons: seasons.length,
+      episodeCount: list.length,
+      type: 'TV Series',
+      airingStatus: 'Finished Airing',
+      contentRating: 'PG-13',
+      posterImage: primary.posterImage,
+      coverImage: primary.posterImage,
+      fallbackPosterImage: primary.posterImage,
+      fallbackCoverImage: primary.posterImage,
+      collections: [],
+      seasons,
+      similarIds: [],
+      hasSub: true,
+      hasDub: list.some((r) => r.audioTrack === 'dub'),
+    };
+  }, [catalogAnime, offlineEpisodes, savedOfflineForRoute, slug]);
+
+  // Enforce PWA install gate when opening offline playback without installed app
+  useEffect(() => {
+    const wantsOffline = new URLSearchParams(window.location.search).get('offline') === '1';
+    if ((wantsOffline || !isOnline) && !isInstalled) {
+      requirePWAForOffline(
+        `Install the TwinTails app to watch "${anime?.title || 'this episode'}" offline inside the platform.`
+      );
+    }
+  }, [isOnline, isInstalled, anime?.title, requirePWAForOffline]);
 
   useEffect(() => {
-    if (anime) {
+    if (anime || !isOnline) {
       setLoadingExternal(false);
       return;
     }
@@ -102,16 +206,19 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
     return () => {
       cancelled = true;
     };
-  }, [slug, anime, fetchOrGetAnimeBySlug]);
+  }, [slug, anime, isOnline, fetchOrGetAnimeBySlug]);
 
   useEffect(() => {
-    if (anime) {
+    if (anime && isOnline && catalogAnime) {
       void loadLiveSeasons(anime);
     }
-  }, [anime?.id, loadLiveSeasons]);
+  }, [anime?.id, isOnline, catalogAnime, loadLiveSeasons]);
 
   const episode = useMemo(
-    () => (anime ? getEpisodeById(anime, episodeId) : undefined),
+    () =>
+      anime
+        ? getEpisodeById(anime, episodeId) || anime.seasons[0]?.episodes[0]
+        : undefined,
     [anime, episodeId, getEpisodeById]
   );
 
@@ -383,10 +490,10 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
     }
   }, [anime?.id, episode?.id]);
 
-  // Persist watch progress helper
+  // Persist watch progress helper (skipped when offline to avoid stressing Firestore)
   const persistProgress = useCallback(
     (pos: number, dur: number) => {
-      if (!anime || !episode || dur <= 0) return;
+      if (!anime || !episode || dur <= 0 || !isOnline) return;
       const completed = isEpisodeCompleted(pos, dur);
       void recordPlaybackProgress({
         animeId: anime.id,
@@ -398,7 +505,7 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
         completed,
       });
     },
-    [anime, episode, recordPlaybackProgress]
+    [anime, episode, isOnline, recordPlaybackProgress]
   );
 
   // Sync Auto-Next Countdown handled below after navigateWithParty
@@ -1297,6 +1404,35 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
   const displayedTime = isScrubbing ? scrubTime : currentTime;
   const progressPct = duration > 0 ? Math.min(100, (displayedTime / duration) * 100) : 0;
 
+  const offlineEpKey = buildOfflineEpisodeKey(anime.slug, episode.id, resolvedAudioTrack);
+  const savedOfflineEpisode = getSavedEpisode(anime.slug, episode.id, resolvedAudioTrack);
+  const activeOfflineDl = getActiveDownload(offlineEpKey);
+
+  const handleSaveCurrentEpisodeOffline = async () => {
+    if (activeOfflineDl) {
+      cancelOfflineDownload(offlineEpKey);
+      notify('info', 'Offline download cancelled.');
+      return;
+    }
+    if (savedOfflineEpisode) {
+      onNavigate('/downloads');
+      return;
+    }
+    await saveEpisodeOffline({
+      animeId: anime.id,
+      animeSlug: anime.slug,
+      animeTitle: activeSeasonObj?.streamTitle || anime.title,
+      anilistId: activeSeasonObj?.anilistId || anime.anilistId,
+      posterImage: anime.posterImage || anime.coverImage,
+      episodeId: episode.id,
+      seasonNumber: activeSeasonObj?.anilistId ? 1 : episode.seasonNumber,
+      episodeNumber: episode.episodeNumber,
+      episodeTitle: episode.title,
+      audioTrack: resolvedAudioTrack,
+      quality: streamQuality !== 'auto' ? streamQuality : '720p',
+    });
+  };
+
   const handleDownloadCurrentEpisode = async () => {
     if (isDownloadingEpisode) {
       downloadAbortRef.current?.abort();
@@ -1310,7 +1446,7 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
     downloadAbortRef.current = controller;
     setIsDownloadingEpisode(true);
     setDownloadPct(null);
-    notify('info', `Preparing Season ${episode.seasonNumber} Episode ${episode.episodeNumber} download...`);
+    notify('info', `Preparing Season ${episode.seasonNumber} Episode ${episode.episodeNumber} file...`);
 
     try {
       await downloadEpisodeVideo({
@@ -1323,12 +1459,12 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
         signal: controller.signal,
         onProgress: (pct) => setDownloadPct(pct),
       });
-      notify('success', `Episode ${episode.episodeNumber} saved.`);
+      notify('success', `Episode ${episode.episodeNumber} exported.`);
     } catch (err) {
       if (!controller.signal.aborted) {
         notify(
           'error',
-          err instanceof Error ? err.message : 'Unable to download this episode right now.'
+          err instanceof Error ? err.message : 'Unable to export this episode right now.'
         );
       }
     } finally {
@@ -1440,6 +1576,7 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
                 <>
                   {effectiveSource.sourceType === 'unavailable' || videoLoadFailed ? (
                     <VideoPlayer
+                      animeSlug={anime.slug}
                       animeTitle={activeSeasonObj?.streamTitle || anime.title}
                       anilistId={activeSeasonObj?.anilistId || anime.anilistId}
                       seasonNumber={activeSeasonObj?.anilistId ? 1 : episode.seasonNumber}
@@ -2019,30 +2156,63 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
 
                   <button
                     type="button"
-                    onClick={() => void handleDownloadCurrentEpisode()}
-                    title={isDownloadingEpisode ? 'Click to cancel download' : 'Download full episode'}
+                    onClick={() => void handleSaveCurrentEpisodeOffline()}
+                    title={
+                      activeOfflineDl
+                        ? 'Click to cancel offline caching'
+                        : savedOfflineEpisode
+                          ? 'Saved in offline library — open Downloads'
+                          : 'Cache episode segments locally for offline watching'
+                    }
                     className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-lg border text-xs font-semibold transition-colors cursor-pointer ${
-                      isDownloadingEpisode
-                        ? 'bg-madder-600/20 border-madder-500 text-madder-300 hover:bg-madder-600/30'
-                        : 'bg-[#11121B] border-white/15 text-slate-200 hover:border-madder-500/70 hover:text-white'
+                      savedOfflineEpisode
+                        ? 'bg-emerald-500/15 border-emerald-500/50 text-emerald-300 hover:bg-emerald-500/25'
+                        : activeOfflineDl
+                          ? 'bg-madder-600/20 border-madder-500 text-madder-300 hover:bg-madder-600/30'
+                          : 'bg-[#11121B] border-white/15 text-slate-200 hover:border-madder-500/70 hover:text-white'
                     }`}
                   >
-                    {isDownloadingEpisode ? (
+                    {activeOfflineDl ? (
                       <>
                         <Loader2 className="w-3.5 h-3.5 animate-spin text-madder-400" />
                         <span>
-                          {downloadPct !== null
-                            ? `Downloading ${downloadPct}% · Cancel`
-                            : 'Downloading... · Cancel'}
+                          {activeOfflineDl.phase === 'preparing'
+                            ? 'Preparing... · Cancel'
+                            : `Saving Offline ${activeOfflineDl.progress}% · Cancel`}
                         </span>
+                      </>
+                    ) : savedOfflineEpisode ? (
+                      <>
+                        <Check className="w-3.5 h-3.5 text-emerald-400" />
+                        <span>Saved Offline</span>
                       </>
                     ) : (
                       <>
                         <Download className="w-3.5 h-3.5 text-madder-400" />
-                        <span>Download Episode</span>
+                        <span>Save Offline</span>
                       </>
                     )}
                   </button>
+
+                  {isOnline && (
+                    <button
+                      type="button"
+                      onClick={() => void handleDownloadCurrentEpisode()}
+                      title={isDownloadingEpisode ? 'Click to cancel export' : 'Export episode video file'}
+                      className="inline-flex items-center gap-1 p-0 bg-transparent border-0 text-xs font-medium text-slate-400 hover:text-white transition-colors cursor-pointer"
+                    >
+                      {isDownloadingEpisode ? (
+                        <>
+                          <Loader2 className="w-3.5 h-3.5 animate-spin text-madder-400" />
+                          <span>
+                            {downloadPct !== null ? `Exporting ${downloadPct}%` : 'Exporting...'}
+                          </span>
+                        </>
+                      ) : (
+                        <span>Export MP4</span>
+                      )}
+                    </button>
+                  )}
 
                   <span className="text-xs font-mono text-slate-400">
                     Aired {episode.airedDate}

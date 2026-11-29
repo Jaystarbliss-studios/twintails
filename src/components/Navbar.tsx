@@ -2,7 +2,9 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Bell, LogIn, Menu, Search, Shield, User, X } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useLibrary } from '../context/LibraryContext';
+import { useOffline } from '../context/OfflineContext';
 import { BrandLogo } from './BrandLogo';
+import { PWAInstallButton } from './PWAInstallUI';
 
 interface NavbarProps {
   currentPath: string;
@@ -16,13 +18,15 @@ const NAV_LINKS = [
   { label: 'Movies', path: '/movies' },
   { label: 'Series', path: '/series' },
   { label: 'Manga', path: '/manga' },
-  { label: 'Genres', path: '/genres' },
+  { label: 'Downloads', path: '/downloads' },
   { label: 'Watchlist', path: '/my-list' },
 ];
 
 export function Navbar({ currentPath, onNavigate, onOpenSearch }: NavbarProps) {
   const { firebaseUser, profile, isAdmin, logout } = useAuth();
   const { notifications, markNotificationRead, markAllNotificationsRead } = useLibrary();
+  const { offlineEpisodes, offlineChapters } = useOffline();
+  const offlineCount = offlineEpisodes.length + offlineChapters.length;
 
   const [scrolled, setScrolled] = useState(false);
   const [notifOpen, setNotifOpen] = useState(false);
@@ -100,7 +104,12 @@ export function Navbar({ currentPath, onNavigate, onOpenSearch }: NavbarProps) {
                     : 'text-slate-300 border-transparent hover:text-white'
                 }`}
               >
-                {link.label}
+                <span>{link.label}</span>
+                {link.path === '/downloads' && offlineCount > 0 && (
+                  <span className="ml-1 text-[10px] font-mono text-madder-400">
+                    ({offlineCount})
+                  </span>
+                )}
               </a>
             );
           })}
@@ -123,8 +132,9 @@ export function Navbar({ currentPath, onNavigate, onOpenSearch }: NavbarProps) {
           )}
         </nav>
 
-        {/* Zone 3: Search Bar Trigger, Notifications, Auth / Profile */}
+        {/* Zone 3: Install App, Search Bar Trigger, Notifications, Auth / Profile */}
         <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
+          <PWAInstallButton compact className="hidden md:inline-flex" />
           {/* MovieBox Search Trigger */}
           <button
             type="button"
@@ -318,6 +328,7 @@ export function Navbar({ currentPath, onNavigate, onOpenSearch }: NavbarProps) {
         >
           {[
             ...NAV_LINKS,
+            { label: 'Genres', path: '/genres' },
             { label: 'Discover', path: '/discover' },
             ...(isAdmin ? [{ label: 'Admin Console', path: '/admin' }] : []),
           ].map((link) => {
@@ -336,9 +347,13 @@ export function Navbar({ currentPath, onNavigate, onOpenSearch }: NavbarProps) {
                 }`}
               >
                 {link.label}
+                {link.path === '/downloads' && offlineCount > 0 ? ` (${offlineCount})` : ''}
               </a>
             );
           })}
+          <div className="col-span-2 pt-2 border-t border-white/[0.08]">
+            <PWAInstallButton className="w-full justify-center" />
+          </div>
         </nav>
       )}
     </header>

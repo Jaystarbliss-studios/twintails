@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { LibraryProvider } from './context/LibraryContext';
 import { MangaProvider } from './context/MangaContext';
+import { OfflineProvider } from './context/OfflineContext';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { Navbar } from './components/Navbar';
 import { MobileBottomNav } from './components/MobileBottomNav';
@@ -9,6 +10,7 @@ import { SearchOverlay } from './components/SearchOverlay';
 import { Footer } from './components/Footer';
 import { ToastContainer } from './components/ToastContainer';
 import { KeyboardShortcutsModal } from './components/KeyboardShortcutsModal';
+import { OfflineIndicator, PWAInstallGateModal } from './components/PWAInstallUI';
 import { useKeyboardShortcuts } from './hooks/useKeyboardShortcuts';
 import { HomePage } from './pages/HomePage';
 import { BrowsePage } from './pages/BrowsePage';
@@ -22,6 +24,7 @@ import { AdminDashboardPage } from './pages/AdminDashboardPage';
 import { MangaHomePage } from './pages/MangaHomePage';
 import { MangaDetailPage } from './pages/MangaDetailPage';
 import { MangaReaderPage } from './pages/MangaReaderPage';
+import { DownloadsPage } from './pages/DownloadsPage';
 
 const WATCH_ORIGIN_STORAGE_KEY = 'anix_watch_origin';
 
@@ -173,6 +176,9 @@ function AppShell() {
     if (pathname === '/my-list') {
       return <MyListPage onNavigate={navigate} />;
     }
+    if (pathname === '/downloads') {
+      return <DownloadsPage onNavigate={navigate} />;
+    }
     if (pathname === '/login') {
       return <AuthPage mode="login" onNavigate={navigate} />;
     }
@@ -247,6 +253,8 @@ function AppShell() {
         open={shortcutsModalOpen}
         onClose={() => setShortcutsModalOpen(false)}
       />
+      <PWAInstallGateModal />
+      <OfflineIndicator onNavigate={navigate} />
       <ToastContainer />
     </div>
   );
@@ -258,7 +266,9 @@ export default function App() {
       <AuthProvider>
         <LibraryProvider>
           <MangaProvider>
-            <AppShell />
+            <OfflineProvider>
+              <AppShell />
+            </OfflineProvider>
           </MangaProvider>
         </LibraryProvider>
       </AuthProvider>

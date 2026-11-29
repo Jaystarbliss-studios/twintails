@@ -1,4 +1,5 @@
 import type { Manga, MangaChapter, MangaPage, ReaderMode } from '../types/manga';
+import { getOfflineMangaChapterPages } from '../lib/offlineStorage';
 
 export const INITIAL_PREFETCH_BATCH = 6;
 export const ROLLING_BATCH_SIZE = 5;
@@ -14,6 +15,7 @@ const MAX_CACHED_CHAPTERS = 40;
 const chapterPagesCache = new Map<string, CachedChapterPagesResult>();
 const inFlightChapterRequests = new Map<string, Promise<CachedChapterPagesResult>>();
 const warmedImageUrls = new Set<string>();
+const offlineBlobUrls = new Set<string>();
 
 /**
  * Returns how many pages should be mounted/loaded immediately when a chapter opens.
@@ -130,6 +132,10 @@ export function getCachedChapterPages(
 }
 
 export function clearChapterPagesCache(): void {
+  for (const url of offlineBlobUrls) {
+    URL.revokeObjectURL(url);
+  }
+  offlineBlobUrls.clear();
   chapterPagesCache.clear();
   inFlightChapterRequests.clear();
   warmedImageUrls.clear();
@@ -153,6 +159,7 @@ export function hasCustomAdminPages(chapter: MangaChapter | undefined): boolean 
 /**
  * Fetches chapter pages with client-side caching & in-flight deduplication so preloaded
  * chapters open instantaneously when the reader scrolls into or navigates to them.
+ * Checks browser-local IndexedDB offline storage first for zero-network offline reading.
  */
 export async function fetchChapterPagesCached(params: {
   manga: Manga;
@@ -190,6 +197,38 @@ export async function fetchChapterPagesCached(params: {
     if (pending) {
       return pending;
     }
+  }
+
+  // Check IndexedDB offline storage first (instant & works 100% offline with zero Firestore calls)
+  if (excludeProviders.length === 0 && !forceRefresh) {
+    try {
+      const offline = await getOfflineMangaChapterPages(manga.slug, chapterId);
+      if (offline && offline.pages.length > 0) {
+        const mappedOffline: MangaPage[] = offline.pages.map((p) => {
+          const blobUrl = URL.createObjectURL(p.blob);
+          offlineBlobUrls.add(blobUrl);
+          return {
+            id: `${chapterId}-offline-p-${p.pageNumber}`,
+            mangaId: manga.id,
+            chapterId,
+            pageNumber: p.pageNumber,
+            imageUrl: blobUrl,
+          };
+        });
+        const result: CachedChapterPagesResult = {
+          pages: mappedOffline,
+          providerUsed: 'offline',
+        };
+        setCachedChapterPages(cacheKey, result);
+        return result;
+      }
+    } catch {
+      // Fall through to online fetch
+    }
+  }
+
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    throw new Error('You are offline and this chapter has not been saved to this device yet.');
   }
 
   const searchParams = new URLSearchParams({
