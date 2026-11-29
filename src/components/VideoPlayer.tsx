@@ -22,6 +22,16 @@ import {
   type OfflineEpisodeRecord,
 } from '../lib/offlineStorage';
 import { IDB_MANIFEST_URI } from '../utils/offlineManifestLogic';
+import {
+  computeRotatedSeekRatio,
+  enterLandscapeFullscreen,
+  exitLandscapeFullscreen,
+  getFullscreenElement,
+  isPortraitViewport,
+  isTouchMobileViewport,
+  shouldUseCssLandscapeRotation,
+  unlockScreenOrientation,
+} from '../utils/fullscreenLandscape';
 
 export interface VideoSourceOption {
   url: string;
@@ -68,11 +78,13 @@ export interface VideoPlayerProps {
   preferredQuality?: string;
   subtitleLang?: 'off' | 'en' | 'ja' | 'es';
   controlsMode?: 'custom' | 'external';
+  fillContainer?: boolean;
   externalVideoRef?: React.RefObject<HTMLVideoElement | null>;
   initialPositionSeconds?: number;
   isAdmin?: boolean;
   onManageSource?: () => void;
   onTogglePlay?: () => void;
+  onSurfaceTap?: (isTouch: boolean) => void;
   onQualityLevelsChange?: (levels: QualityLevelOption[]) => void;
   onSubtitleCueChange?: (text: string) => void;
   onLoadedMetadata?: (e: React.SyntheticEvent<HTMLVideoElement>) => void;
@@ -139,11 +151,13 @@ export function VideoPlayer({
   preferredQuality = 'auto',
   subtitleLang = 'en',
   controlsMode = 'custom',
+  fillContainer = false,
   externalVideoRef,
   initialPositionSeconds = 0,
   isAdmin = false,
   onManageSource,
   onTogglePlay,
+  onSurfaceTap,
   onQualityLevelsChange,
   onSubtitleCueChange,
   onLoadedMetadata,
@@ -157,6 +171,9 @@ export function VideoPlayer({
   const localVideoRef = useRef<HTMLVideoElement | null>(null);
   const wrapperRef = useRef<HTMLDivElement | null>(null);
   const hlsRef = useRef<Hls | null>(null);
+  const localHideControlsTimerRef = useRef<number | null>(null);
+  const localOrientationLockedRef = useRef<boolean>(false);
+  const lastPointerTypeRef = useRef<string>('mouse');
   const retryCountsRef = useRef<{ network: number; media: number }>({ network: 0, media: 0 });
   const initialSeekDoneRef = useRef<string | null>(null);
   const failedProvidersRef = useRef<string[]>([]);
@@ -198,6 +215,9 @@ export function VideoPlayer({
   const [localVolume, setLocalVolume] = useState(0.85);
   const [localMuted, setLocalMuted] = useState(false);
   const [localFullscreen, setLocalFullscreen] = useState(false);
+  const [localPseudoFullscreen, setLocalPseudoFullscreen] = useState(false);
+  const [localCssRotated, setLocalCssRotated] = useState(false);
+  const [localControlsVisible, setLocalControlsVisible] = useState(true);
   const [localSubtitleIndex, setLocalSubtitleIndex] = useState<number>(0);
 
   // Reset provider state when switching episodes or audio track
@@ -691,7 +711,137 @@ export function VideoPlayer({
     };
   }, [controlsMode, subtitleLang, localSubtitleIndex, proxiedSubtitles]);
 
+  const clearLocalHideTimer = useCallback(() => {
+    if (localHideControlsTimerRef.current !== null) {
+      window.clearTimeout(localHideControlsTimerRef.current);
+      localHideControlsTimerRef.current = null;
+    }
+  }, []);
+
+  const scheduleLocalAutoHide = useCallback(() => {
+    clearLocalHideTimer();
+    if (controlsMode !== 'custom' || !localPlaying || isLocalScrubbing) return;
+    localHideControlsTimerRef.current = window.setTimeout(() => {
+      setLocalControlsVisible(false);
+    }, 3000);
+  }, [clearLocalHideTimer, controlsMode, localPlaying, isLocalScrubbing]);
+
+  const revealLocalControls = useCallback(() => {
+    setLocalControlsVisible(true);
+    scheduleLocalAutoHide();
+  }, [scheduleLocalAutoHide]);
+
+  useEffect(() => {
+    if (controlsMode !== 'custom') return;
+    if (!localPlaying || isLocalScrubbing) {
+      clearLocalHideTimer();
+      setLocalControlsVisible(true);
+      return;
+    }
+    scheduleLocalAutoHide();
+    return () => clearLocalHideTimer();
+  }, [controlsMode, localPlaying, localFullscreen, isLocalScrubbing, clearLocalHideTimer, scheduleLocalAutoHide]);
+
+  useEffect(() => {
+    if (controlsMode !== 'custom') return;
+    const syncOrientationAndFullscreen = () => {
+      const nativeFs = Boolean(getFullscreenElement());
+      const active = nativeFs || localPseudoFullscreen;
+      setLocalFullscreen(active);
+      if (!active) {
+        localOrientationLockedRef.current = false;
+        setLocalCssRotated(false);
+        unlockScreenOrientation();
+        return;
+      }
+      setLocalCssRotated(
+        shouldUseCssLandscapeRotation({
+          isFullscreen: active,
+          isMobile: isTouchMobileViewport(),
+          isPortrait: isPortraitViewport(),
+          orientationLocked: localOrientationLockedRef.current,
+        })
+      );
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && localPseudoFullscreen) {
+        setLocalPseudoFullscreen(false);
+        setLocalFullscreen(false);
+        setLocalCssRotated(false);
+        localOrientationLockedRef.current = false;
+        void exitLandscapeFullscreen();
+      }
+    };
+
+    document.addEventListener('fullscreenchange', syncOrientationAndFullscreen);
+    document.addEventListener('webkitfullscreenchange', syncOrientationAndFullscreen);
+    window.addEventListener('resize', syncOrientationAndFullscreen);
+    window.addEventListener('orientationchange', syncOrientationAndFullscreen);
+    window.addEventListener('keydown', onKeyDown);
+
+    return () => {
+      document.removeEventListener('fullscreenchange', syncOrientationAndFullscreen);
+      document.removeEventListener('webkitfullscreenchange', syncOrientationAndFullscreen);
+      window.removeEventListener('resize', syncOrientationAndFullscreen);
+      window.removeEventListener('orientationchange', syncOrientationAndFullscreen);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [controlsMode, localPseudoFullscreen]);
+
+  useEffect(() => {
+    if (!localPseudoFullscreen) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => {
+      document.body.style.overflow = prevOverflow;
+    };
+  }, [localPseudoFullscreen]);
+
+  useEffect(() => {
+    return () => {
+      clearLocalHideTimer();
+      if (controlsMode === 'custom') {
+        unlockScreenOrientation();
+      }
+    };
+  }, [clearLocalHideTimer, controlsMode]);
+
   const handleVideoClick = () => {
+    const isTouch =
+      lastPointerTypeRef.current === 'touch' ||
+      lastPointerTypeRef.current === 'pen' ||
+      isTouchMobileViewport();
+
+    if (onSurfaceTap) {
+      onSurfaceTap(isTouch);
+      return;
+    }
+
+    if (controlsMode === 'custom' && (isTouch || localFullscreen) && localPlaying) {
+      if (!localControlsVisible) {
+        revealLocalControls();
+      } else {
+        clearLocalHideTimer();
+        setLocalControlsVisible(false);
+      }
+      return;
+    }
+
+    if (onTogglePlay) {
+      onTogglePlay();
+      return;
+    }
+    const v = localVideoRef.current;
+    if (!v) return;
+    if (v.paused) {
+      void v.play().catch(() => {});
+    } else {
+      v.pause();
+    }
+  };
+
+  const handleCenterPlayClick = () => {
     if (onTogglePlay) {
       onTogglePlay();
       return;
@@ -715,12 +865,41 @@ export function VideoPlayer({
   const handleLocalFullscreen = async () => {
     const el = wrapperRef.current;
     if (!el) return;
-    if (!document.fullscreenElement) {
-      await el.requestFullscreen?.();
-      setLocalFullscreen(true);
+    if (!localFullscreen && !getFullscreenElement()) {
+      const result = await enterLandscapeFullscreen(el);
+      localOrientationLockedRef.current = result.orientationLocked;
+      setLocalPseudoFullscreen(result.mode === 'pseudo-landscape');
+      setLocalFullscreen(result.active);
+      setLocalCssRotated(result.needsCssRotation);
+      revealLocalControls();
     } else {
-      await document.exitFullscreen?.();
+      setLocalPseudoFullscreen(false);
       setLocalFullscreen(false);
+      setLocalCssRotated(false);
+      localOrientationLockedRef.current = false;
+      await exitLandscapeFullscreen();
+      revealLocalControls();
+    }
+  };
+
+  const seekLocalFromPointer = (clientX: number, clientY: number, targetEl: HTMLElement) => {
+    if (localDuration <= 0) return;
+    const rect = targetEl.getBoundingClientRect();
+    const ratio = computeRotatedSeekRatio({
+      clientX,
+      clientY,
+      rect,
+      isCssRotated: localCssRotated,
+    });
+    const nextTime = Math.max(0, Math.min(localDuration, ratio * localDuration));
+    setLocalScrubTime(nextTime);
+    setLocalTime(nextTime);
+    if (localVideoRef.current && Number.isFinite(nextTime)) {
+      try {
+        localVideoRef.current.currentTime = nextTime;
+      } catch {
+        // Ignore seek error while stream metadata is still loading
+      }
     }
   };
 
@@ -728,8 +907,52 @@ export function VideoPlayer({
   const progressPct =
     localDuration > 0 ? Math.min(100, (displayedLocalTime / localDuration) * 100) : 0;
 
+  const hideCursor =
+    controlsMode === 'custom' && localFullscreen && localPlaying && !localControlsVisible;
+
+  const wrapperClassName = localPseudoFullscreen
+    ? 'fixed inset-0 z-[100] w-screen h-[100dvh] bg-black overflow-hidden select-none'
+    : fillContainer || localFullscreen
+      ? 'relative w-full h-full bg-black overflow-hidden select-none'
+      : 'relative w-full aspect-video bg-black overflow-hidden select-none';
+
+  const stageStyle: React.CSSProperties | undefined = localCssRotated
+    ? {
+        position: 'fixed',
+        top: '50%',
+        left: '50%',
+        width: '100dvh',
+        height: '100dvw',
+        transform: 'translate(-50%, -50%) rotate(90deg)',
+        transformOrigin: 'center center',
+      }
+    : undefined;
+
   return (
-    <div ref={wrapperRef} className="relative w-full aspect-video bg-black overflow-hidden">
+    <div
+      ref={wrapperRef}
+      onPointerDown={(e) => {
+        lastPointerTypeRef.current = e.pointerType || 'mouse';
+        if (controlsMode === 'custom' && localControlsVisible) {
+          revealLocalControls();
+        }
+      }}
+      onMouseMove={() => {
+        if (controlsMode === 'custom' && lastPointerTypeRef.current !== 'touch') {
+          revealLocalControls();
+        }
+      }}
+      onMouseLeave={() => {
+        if (controlsMode === 'custom' && localPlaying && !isLocalScrubbing) {
+          setLocalControlsVisible(false);
+        }
+      }}
+      className={`${wrapperClassName} ${hideCursor ? 'cursor-none' : ''}`}
+    >
+      <div
+        style={stageStyle}
+        className={localCssRotated ? 'bg-black overflow-hidden' : 'relative w-full h-full bg-black'}
+      >
       <video
         ref={setCombinedVideoRef}
         poster={poster}
@@ -789,7 +1012,7 @@ export function VideoPlayer({
         <button
           type="button"
           aria-label="Play video"
-          onClick={handleVideoClick}
+          onClick={handleCenterPlayClick}
           className="absolute inset-0 z-10 flex items-center justify-center bg-black/25 hover:bg-black/35 transition-colors cursor-pointer border-0"
         >
           <span className="w-16 h-16 sm:w-20 sm:h-20 rounded-full bg-madder-600/90 hover:bg-madder-500 text-white flex items-center justify-center shadow-2xl transition-transform hover:scale-105">
@@ -854,42 +1077,86 @@ export function VideoPlayer({
       {controlsMode === 'custom' && !playerError && (
         <div
           onClick={(e) => e.stopPropagation()}
-          className="absolute inset-x-0 bottom-0 z-20 bg-gradient-to-t from-black/95 via-black/70 to-transparent px-4 pt-10 pb-3"
+          className={`absolute inset-x-0 bottom-0 z-20 bg-gradient-to-t from-black/95 via-black/70 to-transparent px-4 pt-10 pb-3 transition-opacity duration-300 ${
+            localControlsVisible || !localPlaying ? 'opacity-100' : 'opacity-0 pointer-events-none'
+          }`}
         >
           <div className="mb-3 flex items-center gap-3">
-            <input
-              type="range"
-              aria-label="Seek timeline"
-              min={0}
-              max={localDuration || 1}
-              step={0.1}
-              value={displayedLocalTime}
-              onPointerDown={() => {
-                setIsLocalScrubbing(true);
-                setLocalScrubTime(localTime);
-              }}
-              onChange={(e) => {
-                const t = Number(e.target.value);
-                setLocalScrubTime(t);
-                setLocalTime(t);
-                if (localVideoRef.current && Number.isFinite(t)) {
-                  localVideoRef.current.currentTime = t;
-                }
-              }}
-              onPointerUp={() => setIsLocalScrubbing(false)}
-              onBlur={() => setIsLocalScrubbing(false)}
-              style={{
-                background: `linear-gradient(to right, #C4253B ${progressPct}%, rgba(255,255,255,0.22) ${progressPct}%)`,
-              }}
-              className="w-full h-1.5 rounded-full appearance-none cursor-pointer accent-madder-500"
-            />
+            {localCssRotated ? (
+              <div
+                role="slider"
+                aria-label="Seek timeline"
+                aria-valuemin={0}
+                aria-valuemax={Math.round(localDuration || 1)}
+                aria-valuenow={Math.round(displayedLocalTime)}
+                tabIndex={0}
+                onPointerDown={(e) => {
+                  e.stopPropagation();
+                  e.currentTarget.setPointerCapture?.(e.pointerId);
+                  setIsLocalScrubbing(true);
+                  seekLocalFromPointer(e.clientX, e.clientY, e.currentTarget);
+                }}
+                onPointerMove={(e) => {
+                  if (!isLocalScrubbing) return;
+                  seekLocalFromPointer(e.clientX, e.clientY, e.currentTarget);
+                }}
+                onPointerUp={(e) => {
+                  e.currentTarget.releasePointerCapture?.(e.pointerId);
+                  setIsLocalScrubbing(false);
+                }}
+                onPointerCancel={() => setIsLocalScrubbing(false)}
+                className="relative w-full h-5 flex items-center cursor-pointer touch-none"
+              >
+                <div className="w-full h-1.5 rounded-full bg-white/25 overflow-hidden">
+                  <div
+                    className="h-full bg-madder-500 rounded-full"
+                    style={{ width: `${progressPct}%` }}
+                  />
+                </div>
+                <span
+                  className="absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-3.5 h-3.5 rounded-full bg-madder-400 shadow"
+                  style={{ left: `${progressPct}%` }}
+                />
+              </div>
+            ) : (
+              <input
+                type="range"
+                aria-label="Seek timeline"
+                min={0}
+                max={localDuration || 1}
+                step={0.1}
+                value={Math.min(displayedLocalTime, localDuration || 1)}
+                onPointerDown={() => {
+                  setIsLocalScrubbing(true);
+                  setLocalScrubTime(localTime);
+                }}
+                onChange={(e) => {
+                  const t = Number(e.target.value);
+                  setLocalScrubTime(t);
+                  setLocalTime(t);
+                  if (localVideoRef.current && Number.isFinite(t)) {
+                    try {
+                      localVideoRef.current.currentTime = t;
+                    } catch {
+                      // ignore if metadata not yet seekable
+                    }
+                  }
+                }}
+                onPointerUp={() => setIsLocalScrubbing(false)}
+                onBlur={() => setIsLocalScrubbing(false)}
+                style={{
+                  background: `linear-gradient(to right, #C4253B ${progressPct}%, rgba(255,255,255,0.22) ${progressPct}%)`,
+                }}
+                className="w-full h-1.5 rounded-full appearance-none cursor-pointer accent-madder-500"
+              />
+            )}
           </div>
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-3">
               <button
                 type="button"
                 aria-label={localPlaying ? 'Pause' : 'Play'}
-                onClick={handleVideoClick}
+                onClick={handleCenterPlayClick}
                 className="p-1 bg-transparent border-0 text-madder-400 hover:text-madder-300 cursor-pointer"
               >
                 {localPlaying ? (
@@ -995,6 +1262,7 @@ export function VideoPlayer({
           </div>
         </div>
       )}
+      </div>
     </div>
   );
 }

@@ -30,6 +30,16 @@ import { WatchPartyPanel, type PartyConnectionStatus } from '../components/Watch
 import { downloadEpisodeVideo } from '../utils/episodeDownloader';
 import { buildOfflineEpisodeKey } from '../utils/offlineManifestLogic';
 import {
+  computeRotatedSeekRatio,
+  enterLandscapeFullscreen,
+  exitLandscapeFullscreen,
+  getFullscreenElement,
+  isPortraitViewport,
+  isTouchMobileViewport,
+  shouldUseCssLandscapeRotation,
+  unlockScreenOrientation,
+} from '../utils/fullscreenLandscape';
+import {
   getWatchPartyFromFirestore,
   postWatchPartyMessageToFirestore,
   subscribeWatchPartyMessages,
@@ -234,6 +244,10 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
   const videoRef = useRef<HTMLVideoElement>(null);
   const playerContainerRef = useRef<HTMLDivElement>(null);
   const hideControlsTimer = useRef<number | null>(null);
+  const orientationLockedRef = useRef<boolean>(false);
+  const isPlayingRef = useRef<boolean>(false);
+  const isScrubbingRef = useRef<boolean>(false);
+  const lastPointerTypeRef = useRef<string>('mouse');
   const lastSavedSecRef = useRef<number>(-1);
   const restoredPositionRef = useRef<string | null>(null);
 
@@ -331,6 +345,8 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
   const [subtitleLang, setSubtitleLang] = useState<SubtitleLang>('en');
   const [autoNext, setAutoNext] = useState(profile?.autoPlayNext ?? true);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [pseudoFullscreen, setPseudoFullscreen] = useState(false);
+  const [cssLandscapeRotated, setCssLandscapeRotated] = useState(false);
   const [controlsVisible, setControlsVisible] = useState(true);
   const [nextCountdown, setNextCountdown] = useState<number | null>(null);
   const [videoLoadFailed, setVideoLoadFailed] = useState(false);
@@ -510,34 +526,142 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
 
   // Sync Auto-Next Countdown handled below after navigateWithParty
 
-  // Fullscreen listener
-  useEffect(() => {
-    const onFsChange = () => {
-      setIsFullscreen(Boolean(document.fullscreenElement));
-    };
-    document.addEventListener('fullscreenchange', onFsChange);
-    return () => document.removeEventListener('fullscreenchange', onFsChange);
+  isPlayingRef.current = isPlaying;
+  isScrubbingRef.current = isScrubbing;
+
+  const clearHideControlsTimer = useCallback(() => {
+    if (hideControlsTimer.current !== null) {
+      window.clearTimeout(hideControlsTimer.current);
+      hideControlsTimer.current = null;
+    }
   }, []);
+
+  const scheduleHideControls = useCallback(
+    (delayMs = 3000) => {
+      clearHideControlsTimer();
+      if (!isPlayingRef.current || isScrubbingRef.current) return;
+      hideControlsTimer.current = window.setTimeout(() => {
+        if (isPlayingRef.current && !isScrubbingRef.current) {
+          setControlsVisible(false);
+        }
+      }, delayMs);
+    },
+    [clearHideControlsTimer]
+  );
 
   const revealControls = useCallback(() => {
     setControlsVisible(true);
-    if (hideControlsTimer.current) window.clearTimeout(hideControlsTimer.current);
-    if (isPlaying) {
-      hideControlsTimer.current = window.setTimeout(() => {
-        setControlsVisible(false);
-      }, 3000);
+    scheduleHideControls(3000);
+  }, [scheduleHideControls]);
+
+  // Automatically hide controls after 3s whenever playing (especially in mobile/desktop fullscreen)
+  useEffect(() => {
+    if (!isPlaying || isScrubbing) {
+      clearHideControlsTimer();
+      setControlsVisible(true);
+      return;
     }
-  }, [isPlaying]);
+    scheduleHideControls(3000);
+    return () => clearHideControlsTimer();
+  }, [isPlaying, isFullscreen, isScrubbing, clearHideControlsTimer, scheduleHideControls]);
+
+  // Fullscreen, orientation, and resize synchronization
+  useEffect(() => {
+    const syncFullscreenAndOrientation = () => {
+      const nativeFs = Boolean(getFullscreenElement());
+      const active = nativeFs || pseudoFullscreen;
+      setIsFullscreen(active);
+
+      if (!active) {
+        orientationLockedRef.current = false;
+        setCssLandscapeRotated(false);
+        unlockScreenOrientation();
+        return;
+      }
+
+      setCssLandscapeRotated(
+        shouldUseCssLandscapeRotation({
+          isFullscreen: active,
+          isMobile: isTouchMobileViewport(),
+          isPortrait: isPortraitViewport(),
+          orientationLocked: orientationLockedRef.current,
+        })
+      );
+    };
+
+    const handleEscapeKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && pseudoFullscreen) {
+        setPseudoFullscreen(false);
+        setIsFullscreen(false);
+        setCssLandscapeRotated(false);
+        orientationLockedRef.current = false;
+        void exitLandscapeFullscreen();
+      }
+    };
+
+    document.addEventListener('fullscreenchange', syncFullscreenAndOrientation);
+    document.addEventListener('webkitfullscreenchange', syncFullscreenAndOrientation);
+    window.addEventListener('resize', syncFullscreenAndOrientation);
+    window.addEventListener('orientationchange', syncFullscreenAndOrientation);
+    window.addEventListener('keydown', handleEscapeKey);
+
+    return () => {
+      document.removeEventListener('fullscreenchange', syncFullscreenAndOrientation);
+      document.removeEventListener('webkitfullscreenchange', syncFullscreenAndOrientation);
+      window.removeEventListener('resize', syncFullscreenAndOrientation);
+      window.removeEventListener('orientationchange', syncFullscreenAndOrientation);
+      window.removeEventListener('keydown', handleEscapeKey);
+    };
+  }, [pseudoFullscreen]);
+
+  // Lock page scroll while pseudo-landscape fullscreen is active (e.g., iOS Safari)
+  useEffect(() => {
+    if (!pseudoFullscreen) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => {
+      document.body.style.overflow = prevOverflow;
+    };
+  }, [pseudoFullscreen]);
+
+  // Clean up timers & screen orientation lock on unmount
+  useEffect(() => {
+    return () => {
+      clearHideControlsTimer();
+      unlockScreenOrientation();
+    };
+  }, [clearHideControlsTimer]);
 
   const togglePlay = useCallback(() => {
     const v = videoRef.current;
     if (!v) return;
     if (v.paused) {
-      void v.play();
+      void v.play().catch(() => {});
     } else {
       v.pause();
     }
   }, []);
+
+  const handlePlayerSurfaceTap = useCallback(
+    (isTouch: boolean) => {
+      if (isTouch || isFullscreen) {
+        if (!isPlayingRef.current) {
+          togglePlay();
+          return;
+        }
+        if (!controlsVisible) {
+          revealControls();
+        } else {
+          clearHideControlsTimer();
+          setControlsVisible(false);
+        }
+        return;
+      }
+      togglePlay();
+      revealControls();
+    },
+    [isFullscreen, controlsVisible, togglePlay, revealControls, clearHideControlsTimer]
+  );
 
   const toggleMute = useCallback(() => {
     const v = videoRef.current;
@@ -549,12 +673,47 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
   const toggleFullscreen = useCallback(async () => {
     const container = playerContainerRef.current;
     if (!container) return;
-    if (!document.fullscreenElement) {
-      await container.requestFullscreen?.();
+
+    if (!isFullscreen && !getFullscreenElement()) {
+      const result = await enterLandscapeFullscreen(container);
+      orientationLockedRef.current = result.orientationLocked;
+      setPseudoFullscreen(result.mode === 'pseudo-landscape');
+      setIsFullscreen(result.active);
+      setCssLandscapeRotated(result.needsCssRotation);
+      revealControls();
     } else {
-      await document.exitFullscreen?.();
+      setPseudoFullscreen(false);
+      setIsFullscreen(false);
+      setCssLandscapeRotated(false);
+      orientationLockedRef.current = false;
+      await exitLandscapeFullscreen();
+      revealControls();
     }
-  }, []);
+  }, [isFullscreen, revealControls]);
+
+  const seekFromPointer = useCallback(
+    (clientX: number, clientY: number, targetEl: HTMLElement) => {
+      if (duration <= 0) return;
+      const rect = targetEl.getBoundingClientRect();
+      const ratio = computeRotatedSeekRatio({
+        clientX,
+        clientY,
+        rect,
+        isCssRotated: cssLandscapeRotated,
+      });
+      const clamped = Math.max(0, Math.min(duration, ratio * duration));
+      setScrubTime(clamped);
+      setCurrentTime(clamped);
+      if (videoRef.current && Number.isFinite(clamped)) {
+        try {
+          videoRef.current.currentTime = clamped;
+        } catch {
+          // ignore if metadata not yet seekable
+        }
+      }
+    },
+    [duration, cssLandscapeRotated]
+  );
 
   useEffect(() => {
     const handlePlayerShortcut = (e: CustomEvent<{ command: string }>) => {
@@ -588,9 +747,13 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
     setQuality(newQuality as VideoQuality);
     window.setTimeout(() => {
       if (videoRef.current) {
-        videoRef.current.currentTime = savedTime;
+        try {
+          videoRef.current.currentTime = savedTime;
+        } catch {
+          // ignore if not seekable yet
+        }
         videoRef.current.playbackRate = playbackRate;
-        if (wasPlaying) void videoRef.current.play();
+        if (wasPlaying) void videoRef.current.play().catch(() => {});
       }
     }, 60);
   };
@@ -1558,10 +1721,50 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
           <div className="xl:col-span-8 space-y-4">
             <div
               ref={playerContainerRef}
-              onMouseMove={revealControls}
-              onMouseLeave={() => isPlaying && setControlsVisible(false)}
-              className="relative w-full aspect-video rounded-2xl overflow-hidden bg-black border border-white/10 shadow-2xl select-none"
+              onPointerDown={(e) => {
+                lastPointerTypeRef.current = e.pointerType || 'mouse';
+                if (controlsVisible) {
+                  revealControls();
+                }
+              }}
+              onMouseMove={() => {
+                if (lastPointerTypeRef.current !== 'touch') {
+                  revealControls();
+                }
+              }}
+              onMouseLeave={() => {
+                if (isPlaying && !isScrubbing) {
+                  setControlsVisible(false);
+                }
+              }}
+              className={`${
+                pseudoFullscreen
+                  ? 'fixed inset-0 z-[100] w-screen h-[100dvh] bg-black overflow-hidden select-none'
+                  : isFullscreen
+                    ? 'relative w-full h-full bg-black overflow-hidden select-none'
+                    : 'relative w-full aspect-video rounded-2xl overflow-hidden bg-black border border-white/10 shadow-2xl select-none'
+              } ${isFullscreen && isPlaying && !controlsVisible ? 'cursor-none' : ''}`}
             >
+              <div
+                style={
+                  cssLandscapeRotated
+                    ? {
+                        position: 'fixed',
+                        top: '50%',
+                        left: '50%',
+                        width: '100dvh',
+                        height: '100dvw',
+                        transform: 'translate(-50%, -50%) rotate(90deg)',
+                        transformOrigin: 'center center',
+                      }
+                    : undefined
+                }
+                className={
+                  cssLandscapeRotated
+                    ? 'bg-black overflow-hidden'
+                    : 'relative w-full h-full bg-black'
+                }
+              >
               {effectiveSource.sourceType === 'embed' && activeEmbedUrl ? (
                 /* Authorized Streaming Embed */
                 <iframe
@@ -1587,6 +1790,7 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
                       preferredQuality={streamQuality}
                       subtitleLang={subtitleLang}
                       controlsMode="external"
+                      fillContainer={isFullscreen}
                       externalVideoRef={videoRef}
                       initialPositionSeconds={
                         savedProgress && !savedProgress.completed ? savedProgress.positionSeconds : 0
@@ -1594,6 +1798,7 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
                       isAdmin={isAdmin}
                       onManageSource={() => setAdminModalOpen(true)}
                       onTogglePlay={togglePlay}
+                      onSurfaceTap={handlePlayerSurfaceTap}
                       onQualityLevelsChange={setStreamQualityOptions}
                       onSubtitleCueChange={setStreamSubtitleText}
                       onLoadedMetadata={(e) => {
@@ -1679,7 +1884,13 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
                       poster={episode.thumbnail || anime.coverImage}
                       playsInline
                       preload="metadata"
-                      onClick={togglePlay}
+                      onClick={() => {
+                        const isTouch =
+                          lastPointerTypeRef.current === 'touch' ||
+                          lastPointerTypeRef.current === 'pen' ||
+                          isTouchMobileViewport();
+                        handlePlayerSurfaceTap(isTouch);
+                      }}
                       onLoadedMetadata={(e) => {
                         const v = e.currentTarget;
                         setDuration(v.duration || episode.durationSeconds);
@@ -1820,47 +2031,120 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
                     </div>
                   )}
 
+                  {/* Fullscreen Top Bar (auto-hides together with bottom controls) */}
+                  {isFullscreen && (
+                    <div
+                      onClick={(e) => e.stopPropagation()}
+                      className={`absolute inset-x-0 top-0 z-20 flex items-center justify-between gap-3 bg-gradient-to-b from-black/90 via-black/45 to-transparent px-4 pt-3 pb-8 transition-opacity duration-300 ${
+                        controlsVisible || !isPlaying
+                          ? 'opacity-100'
+                          : 'opacity-0 pointer-events-none'
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        <p className="text-sm font-semibold text-white truncate">
+                          {anime.title}
+                        </p>
+                        <p className="text-xs text-slate-300 truncate">
+                          {activeSeasonObj?.title || `Season ${episode.seasonNumber}`} · Ep.{' '}
+                          {episode.episodeNumber}
+                          {episode.title ? ` — ${episode.title}` : ''}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        aria-label="Exit fullscreen"
+                        onClick={toggleFullscreen}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-xs font-medium text-white shrink-0 transition-colors cursor-pointer"
+                      >
+                        <Minimize className="w-4 h-4" />
+                        <span>Exit</span>
+                      </button>
+                    </div>
+                  )}
+
                   {/* Interactive Controls Bar */}
                   <div
                     onClick={(e) => e.stopPropagation()}
-                    className={`absolute inset-x-0 bottom-0 z-20 bg-gradient-to-t from-black/95 via-black/70 to-transparent px-3 sm:px-4 pt-10 pb-3 transition-opacity duration-200 ${
+                    className={`absolute inset-x-0 bottom-0 z-20 bg-gradient-to-t from-black/95 via-black/70 to-transparent px-3 sm:px-4 pt-10 pb-3 transition-opacity duration-300 ${
                       controlsVisible || !isPlaying ? 'opacity-100' : 'opacity-0 pointer-events-none'
                     }`}
                   >
                     {/* Playback Timeline */}
                     <div className="mb-3 flex items-center gap-3">
-                      <input
-                        type="range"
-                        aria-label="Seek playback timeline"
-                        min={0}
-                        max={duration > 0 ? duration : 1}
-                        step={0.1}
-                        value={Math.min(displayedTime, duration > 0 ? duration : 1)}
-                        onPointerDown={() => {
-                          setIsScrubbing(true);
-                          setScrubTime(currentTime);
-                        }}
-                        onChange={(e) => {
-                          const raw = Number(e.target.value);
-                          const clamped = Math.max(0, Math.min(raw, duration > 0 ? duration : raw));
-                          setScrubTime(clamped);
-                          setCurrentTime(clamped);
-                          if (videoRef.current && Number.isFinite(clamped)) {
-                            try {
-                              videoRef.current.currentTime = clamped;
-                            } catch {
-                              // ignore if metadata not yet seekable
+                      {cssLandscapeRotated ? (
+                        <div
+                          role="slider"
+                          aria-label="Seek playback timeline"
+                          aria-valuemin={0}
+                          aria-valuemax={Math.round(duration > 0 ? duration : 1)}
+                          aria-valuenow={Math.round(displayedTime)}
+                          tabIndex={0}
+                          onPointerDown={(e) => {
+                            e.stopPropagation();
+                            e.currentTarget.setPointerCapture?.(e.pointerId);
+                            setIsScrubbing(true);
+                            seekFromPointer(e.clientX, e.clientY, e.currentTarget);
+                          }}
+                          onPointerMove={(e) => {
+                            if (!isScrubbingRef.current) return;
+                            seekFromPointer(e.clientX, e.clientY, e.currentTarget);
+                          }}
+                          onPointerUp={(e) => {
+                            e.currentTarget.releasePointerCapture?.(e.pointerId);
+                            setIsScrubbing(false);
+                          }}
+                          onPointerCancel={() => setIsScrubbing(false)}
+                          className="relative w-full h-6 flex items-center cursor-pointer touch-none"
+                        >
+                          <div className="w-full h-1.5 rounded-full bg-white/25 overflow-hidden">
+                            <div
+                              className="h-full bg-madder-500 rounded-full"
+                              style={{ width: `${progressPct}%` }}
+                            />
+                          </div>
+                          <span
+                            className="absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-3.5 h-3.5 rounded-full bg-madder-400 shadow"
+                            style={{ left: `${progressPct}%` }}
+                          />
+                        </div>
+                      ) : (
+                        <input
+                          type="range"
+                          aria-label="Seek playback timeline"
+                          min={0}
+                          max={duration > 0 ? duration : 1}
+                          step={0.1}
+                          value={Math.min(displayedTime, duration > 0 ? duration : 1)}
+                          onPointerDown={() => {
+                            setIsScrubbing(true);
+                            setScrubTime(currentTime);
+                          }}
+                          onChange={(e) => {
+                            const raw = Number(e.target.value);
+                            const clamped = Math.max(
+                              0,
+                              Math.min(raw, duration > 0 ? duration : raw)
+                            );
+                            setScrubTime(clamped);
+                            setCurrentTime(clamped);
+                            if (videoRef.current && Number.isFinite(clamped)) {
+                              try {
+                                videoRef.current.currentTime = clamped;
+                              } catch {
+                                // ignore if metadata not yet seekable
+                              }
                             }
-                          }
-                        }}
-                        onPointerUp={() => setIsScrubbing(false)}
-                        onTouchEnd={() => setIsScrubbing(false)}
-                        onBlur={() => setIsScrubbing(false)}
-                        style={{
-                          background: `linear-gradient(to right, #C4253B ${progressPct}%, rgba(255,255,255,0.22) ${progressPct}%)`,
-                        }}
-                        className="w-full h-1.5 hover:h-2 transition-all rounded-full appearance-none cursor-pointer accent-madder-500"
-                      />
+                          }}
+                          onPointerUp={() => setIsScrubbing(false)}
+                          onTouchEnd={() => setIsScrubbing(false)}
+                          onBlur={() => setIsScrubbing(false)}
+                          style={{
+                            background: `linear-gradient(to right, #C4253B ${progressPct}%, rgba(255,255,255,0.22) ${progressPct}%)`,
+                          }}
+                          className="w-full h-1.5 hover:h-2 transition-all rounded-full appearance-none cursor-pointer accent-madder-500"
+                        />
+                      )}
                     </div>
 
                     {/* Bottom Control Row */}
@@ -2110,6 +2394,7 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
                   </div>
                 </>
               )}
+              </div>
             </div>
 
             {/* Now Playing Info Bar */}

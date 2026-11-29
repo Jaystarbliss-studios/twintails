@@ -905,13 +905,45 @@ export function MangaReaderPage({ mangaSlug, chapterId, onNavigate }: MangaReade
     ]
   );
 
-  // Fullscreen toggle
+  // Sync fullscreen state when user exits with Esc or browser controls
+  useEffect(() => {
+    const syncFs = () => {
+      const doc = document as Document & { webkitFullscreenElement?: Element | null };
+      setIsFullscreen(Boolean(doc.fullscreenElement || doc.webkitFullscreenElement));
+    };
+    document.addEventListener('fullscreenchange', syncFs);
+    document.addEventListener('webkitfullscreenchange', syncFs);
+    return () => {
+      document.removeEventListener('fullscreenchange', syncFs);
+      document.removeEventListener('webkitfullscreenchange', syncFs);
+    };
+  }, []);
+
+  // Fullscreen toggle (safely guarded for iOS Safari / restricted browsers)
   const toggleFullscreen = useCallback(() => {
-    if (!document.fullscreenElement) {
-      document.documentElement.requestFullscreen().catch(() => {});
-      setIsFullscreen(true);
+    const doc = document as Document & {
+      webkitFullscreenElement?: Element | null;
+      webkitExitFullscreen?: () => Promise<void> | void;
+    };
+    const root = document.documentElement as HTMLElement & {
+      webkitRequestFullscreen?: () => Promise<void> | void;
+    };
+    const active = Boolean(doc.fullscreenElement || doc.webkitFullscreenElement);
+    if (!active) {
+      try {
+        const req = root.requestFullscreen?.() ?? root.webkitRequestFullscreen?.();
+        void Promise.resolve(req).catch(() => {});
+        setIsFullscreen(true);
+      } catch {
+        setIsFullscreen(false);
+      }
     } else {
-      document.exitFullscreen().catch(() => {});
+      try {
+        const exit = doc.exitFullscreen?.() ?? doc.webkitExitFullscreen?.();
+        void Promise.resolve(exit).catch(() => {});
+      } catch {
+        // ignore
+      }
       setIsFullscreen(false);
     }
   }, []);
