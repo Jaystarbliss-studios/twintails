@@ -1,0 +1,340 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  DEFAULT_BROWSE_FILTERS,
+  computeCommunityRatingStats,
+  filterAndSortAnime,
+  findAdjacentEpisodes,
+  formatDuration,
+  formatRemainingTime,
+  getCardBadges,
+  getCatalogByDiscoverTab,
+  getContinueWatchingItems,
+  getPersonalizedRecommendations,
+  getSearchSuggestions,
+  isEpisodeCompleted,
+  mergeCatalogWithOverrides,
+  validateAuthCredentials,
+  validateReviewInput,
+} from './catalogLogic';
+import type { Anime, AnimeReview, WatchHistoryEntry, WatchlistEntry } from '../types/anime';
+
+const sampleCatalog: Anime[] = [
+  {
+    id: 'astral-eclipse',
+    slug: 'astral-eclipse',
+    title: 'Astral Eclipse',
+    alternativeTitle: 'Hoshikage no Gekishoku',
+    synopsis: 'A swordswoman guards Neo-Edo under a violet moon.',
+    genres: ['Action', 'Fantasy', 'Supernatural'],
+    releaseYear: 2026,
+    studio: 'Studio Tsukimi',
+    director: 'Renji Sato',
+    communityRating: 9.2,
+    ratingCount: 100,
+    popularityScore: 98,
+    totalSeasons: 1,
+    episodeCount: 2,
+    type: 'TV Series',
+    airingStatus: 'Currently Airing',
+    contentRating: 'TV-14',
+    posterImage: '/a.jpg',
+    coverImage: '/a-cover.jpg',
+    collections: ['trending', 'popular'],
+    isTrending: true,
+    isNewRelease: true,
+    isHD: true,
+    watchCount: 250000,
+    similarIds: ['velvet-orbit'],
+    seasons: [
+      {
+        seasonNumber: 1,
+        title: 'Season 1',
+        episodes: [
+          {
+            id: 'ep-1',
+            seasonNumber: 1,
+            episodeNumber: 1,
+            title: 'Lunar Blade',
+            description: 'First episode',
+            durationSeconds: 1440,
+            thumbnail: '/t1.jpg',
+            airedDate: '2026-10-01',
+            sources: {
+              sourceType: 'mp4',
+              url1080p: '/media/astral-1080.mp4',
+              url720p: '/media/astral-720.mp4',
+              url480p: '/media/astral-720.mp4',
+              embedUrl: '',
+              licenseNote: 'Licensed',
+            },
+            subtitles: [],
+          },
+          {
+            id: 'ep-2',
+            seasonNumber: 1,
+            episodeNumber: 2,
+            title: 'Sakura Ashes',
+            description: 'Second episode',
+            durationSeconds: 1440,
+            thumbnail: '/t2.jpg',
+            airedDate: '2026-10-08',
+            sources: {
+              sourceType: 'mp4',
+              url1080p: '/media/astral-1080.mp4',
+              url720p: '/media/astral-720.mp4',
+              url480p: '/media/astral-720.mp4',
+              embedUrl: '',
+              licenseNote: 'Licensed',
+            },
+            subtitles: [],
+          },
+        ],
+      },
+    ],
+  },
+  {
+    id: 'velvet-orbit',
+    slug: 'velvet-orbit',
+    title: 'Velvet Orbit',
+    alternativeTitle: 'Shinku no Kido',
+    synopsis: 'Orbital mechanics and mecha pilots defend Earth ring.',
+    genres: ['Sci-Fi', 'Mecha', 'Drama'],
+    releaseYear: 2024,
+    studio: 'Orbital Works',
+    director: 'Aoi Takahashi',
+    communityRating: 8.6,
+    ratingCount: 50,
+    popularityScore: 84,
+    totalSeasons: 1,
+    episodeCount: 1,
+    type: 'Movie',
+    airingStatus: 'Finished Airing',
+    contentRating: 'PG-13',
+    posterImage: '/b.jpg',
+    coverImage: '/b-cover.jpg',
+    collections: ['movies', 'hidden_gems'],
+    hasSub: true,
+    hasDub: false,
+    watchCount: 120000,
+    similarIds: ['astral-eclipse'],
+    seasons: [],
+  },
+  {
+    id: 'arcane-echo',
+    slug: 'arcane-echo',
+    title: 'Arcane Echo',
+    alternativeTitle: 'Mahou Hibiki',
+    synopsis: 'Fantasy scholars uncover ancient runes beneath the academy.',
+    genres: ['Fantasy', 'Mystery', 'Action'],
+    releaseYear: 2011,
+    studio: 'Studio Tsukimi',
+    director: 'Renji Sato',
+    communityRating: 9.0,
+    ratingCount: 80,
+    popularityScore: 91,
+    totalSeasons: 1,
+    episodeCount: 1,
+    type: 'OVA',
+    airingStatus: 'Upcoming',
+    contentRating: 'TV-14',
+    posterImage: '/c.jpg',
+    coverImage: '/c-cover.jpg',
+    collections: ['recommended', 'classic'],
+    hasSub: true,
+    hasDub: true,
+    watchCount: 60000,
+    similarIds: ['astral-eclipse'],
+    seasons: [],
+  },
+];
+
+test('filterAndSortAnime filters by alternative title, genre, series type, audioFilter, and sorts accurately', () => {
+  const byAlt = filterAndSortAnime(sampleCatalog, {
+    ...DEFAULT_BROWSE_FILTERS,
+    query: 'Hoshikage',
+  });
+  assert.equal(byAlt.length, 1);
+  assert.equal(byAlt[0].id, 'astral-eclipse');
+
+  const bySeries = filterAndSortAnime(sampleCatalog, {
+    ...DEFAULT_BROWSE_FILTERS,
+    type: 'series',
+  });
+  assert.equal(bySeries.length, 2);
+
+  const byDub = filterAndSortAnime(sampleCatalog, {
+    ...DEFAULT_BROWSE_FILTERS,
+    audioFilter: 'dub',
+  });
+  assert.deepEqual(
+    byDub.map((a) => a.id),
+    ['arcane-echo']
+  );
+
+  const byMostWatched = filterAndSortAnime(sampleCatalog, {
+    ...DEFAULT_BROWSE_FILTERS,
+    sortBy: 'most_watched',
+  });
+  assert.deepEqual(
+    byMostWatched.map((a) => a.id),
+    ['astral-eclipse', 'velvet-orbit', 'arcane-echo']
+  );
+});
+
+test('mergeCatalogWithOverrides applies admin edits, additions, and soft-deletes', () => {
+  const overrides: Anime[] = [
+    { ...sampleCatalog[0], title: 'Astral Eclipse: Directors Cut', isFeatured: true },
+    { ...sampleCatalog[1], deleted: true },
+    {
+      ...sampleCatalog[0],
+      id: 'new-admin-anime',
+      slug: 'new-admin-anime',
+      title: 'Crimson Moon Sonata',
+    },
+  ];
+  const merged = mergeCatalogWithOverrides(sampleCatalog, overrides);
+  assert.equal(merged.length, 3);
+  assert.equal(merged[0].title, 'Astral Eclipse: Directors Cut');
+  assert.equal(merged.some((a) => a.id === 'velvet-orbit'), false);
+  assert.equal(merged.some((a) => a.id === 'new-admin-anime'), true);
+});
+
+test('getPersonalizedRecommendations ranks unseen genre/studio matches first', () => {
+  const history: WatchHistoryEntry[] = [
+    {
+      userId: 'u1',
+      animeId: 'astral-eclipse',
+      episodeId: 'ep-1',
+      episodeNumber: 1,
+      episodeTitle: 'Lunar Blade',
+      positionSeconds: 1400,
+      durationSeconds: 1440,
+      completed: true,
+      lastWatchedAt: 100,
+    },
+  ];
+  const watchlist: WatchlistEntry[] = [];
+  const rec = getPersonalizedRecommendations(sampleCatalog, history, watchlist, 3);
+  assert.equal(rec.items[0].id, 'arcane-echo');
+  assert.match(rec.reason, /Action|Fantasy/);
+});
+
+test('getCardBadges and getCatalogByDiscoverTab return accurate labels and slices', () => {
+  assert.deepEqual(getCardBadges(sampleCatalog[0]), ['TRENDING', 'NEW']);
+  assert.equal(getCatalogByDiscoverTab(sampleCatalog, 'upcoming')[0].id, 'arcane-echo');
+  assert.equal(getCatalogByDiscoverTab(sampleCatalog, 'completed')[0].id, 'velvet-orbit');
+  assert.equal(getCatalogByDiscoverTab(sampleCatalog, 'movies')[0].id, 'velvet-orbit');
+  assert.deepEqual(
+    getCatalogByDiscoverTab(sampleCatalog, 'series').map((a) => a.id),
+    ['astral-eclipse', 'arcane-echo']
+  );
+  assert.equal(getCatalogByDiscoverTab(sampleCatalog, 'dubbed')[0].id, 'arcane-echo');
+  assert.equal(getCatalogByDiscoverTab(sampleCatalog, 'classics')[0].id, 'arcane-echo');
+  assert.equal(getCatalogByDiscoverTab(sampleCatalog, 'hidden_gems')[0].id, 'velvet-orbit');
+});
+
+test('getSearchSuggestions prioritizes prefix matches', () => {
+  const suggestions = getSearchSuggestions(sampleCatalog, 'vel');
+  assert.equal(suggestions.length, 1);
+  assert.equal(suggestions[0].id, 'velvet-orbit');
+});
+
+test('isEpisodeCompleted respects the 85% completion threshold', () => {
+  assert.equal(isEpisodeCompleted(20, 24), false);
+  assert.equal(isEpisodeCompleted(21, 24), true);
+  assert.equal(isEpisodeCompleted(0, 0), false);
+});
+
+test('formatDuration and formatRemainingTime produce readable formats', () => {
+  assert.equal(formatDuration(125), '2:05');
+  assert.equal(formatDuration(3661), '1:01:01');
+  assert.equal(formatRemainingTime(60, 240), '3m left');
+  assert.equal(formatRemainingTime(240, 240), 'Finished');
+});
+
+test('computeCommunityRatingStats aggregates base and user reviews cleanly', () => {
+  const reviews: AnimeReview[] = [
+    {
+      id: 'astral-eclipse__u1',
+      animeId: 'astral-eclipse',
+      userId: 'u1',
+      authorName: 'Kaito',
+      authorPhoto: '',
+      rating: 10,
+      title: 'Masterpiece',
+      body: 'Stunning sakuga and soundtrack.',
+      createdAt: 1000,
+      updatedAt: 1000,
+    },
+  ];
+  const stats = computeCommunityRatingStats(9.0, 9, reviews);
+  assert.equal(stats.totalCount, 10);
+  assert.equal(stats.averageRating, 9.1);
+});
+
+test('validateReviewInput and validateAuthCredentials enforce schema bounds', () => {
+  assert.ok(validateReviewInput({ rating: 11, title: 'Ok', body: 'Long enough body text' }));
+  assert.ok(validateReviewInput({ rating: 8, title: 'Ok', body: 'Too short' }));
+  assert.equal(
+    validateReviewInput({ rating: 9, title: 'Great', body: 'Incredible direction and pacing.' }),
+    null
+  );
+
+  assert.ok(validateAuthCredentials({ mode: 'login', email: 'bad-email', password: '123' }));
+  assert.ok(
+    validateAuthCredentials({
+      mode: 'register',
+      email: 'a@b.com',
+      password: 'password123',
+      displayName: 'A',
+    })
+  );
+  assert.equal(
+    validateAuthCredentials({
+      mode: 'register',
+      email: 'a@b.com',
+      password: 'password123',
+      displayName: 'Kuro',
+    }),
+    null
+  );
+});
+
+test('getContinueWatchingItems excludes completed items and returns latest per anime', () => {
+  const history: WatchHistoryEntry[] = [
+    {
+      userId: 'u1',
+      animeId: 'astral-eclipse',
+      episodeId: 'ep-1',
+      episodeNumber: 1,
+      episodeTitle: 'Lunar Blade',
+      positionSeconds: 1400,
+      durationSeconds: 1440,
+      completed: true,
+      lastWatchedAt: 100,
+    },
+    {
+      userId: 'u1',
+      animeId: 'astral-eclipse',
+      episodeId: 'ep-2',
+      episodeNumber: 2,
+      episodeTitle: 'Sakura Ashes',
+      positionSeconds: 720,
+      durationSeconds: 1440,
+      completed: false,
+      lastWatchedAt: 200,
+    },
+  ];
+  const items = getContinueWatchingItems(history, sampleCatalog);
+  assert.equal(items.length, 1);
+  assert.equal(items[0].episode.id, 'ep-2');
+  assert.equal(items[0].progressPercent, 50);
+});
+
+test('findAdjacentEpisodes resolves prev and next across episodes', () => {
+  const { previous, current, next } = findAdjacentEpisodes(sampleCatalog[0], 'ep-1');
+  assert.equal(previous, null);
+  assert.equal(current?.id, 'ep-1');
+  assert.equal(next?.id, 'ep-2');
+});

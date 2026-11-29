@@ -1,0 +1,598 @@
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import {
+  ALL_GENRES,
+  ANIME_CATALOGUE,
+  HERO_FEATURED_IDS,
+  getEpisodeById as getEpisodeFromAnime,
+} from '../data/animeCatalog';
+import { useAuth } from './AuthContext';
+import {
+  removeWatchlistEntry,
+  saveAnimeCatalogItem,
+  saveAuthorizedVideoSource,
+  saveSiteGenres,
+  saveWatchProgress,
+  subscribeAnimeCatalogOverrides,
+  subscribeSiteCatalogSettings,
+  subscribeVideoSources,
+  subscribeWatchHistory,
+  subscribeWatchlist,
+  upsertWatchlistEntry,
+} from '../lib/firestoreService';
+import type {
+  Anime,
+  AppNotification,
+  Episode,
+  EpisodeStreamSources,
+  WatchHistoryEntry,
+  WatchlistEntry,
+  WatchlistStatus,
+} from '../types/anime';
+import {
+  mapAniListMediaToAnime,
+  parseAniListRouteId,
+  type AniListMediaResult,
+} from '../utils/anilistMapper';
+import { fetchAniListJson } from '../utils/anilistClientCache';
+import { mergeCatalogWithOverrides } from '../utils/catalogLogic';
+
+export interface ToastMessage {
+  id: string;
+  type: 'success' | 'error' | 'info';
+  message: string;
+}
+
+interface LibraryContextValue {
+  catalog: Anime[];
+  allKnownAnime: Anime[];
+  heroFeaturedAnime: Anime[];
+  activeGenres: string[];
+  recentSearches: string[];
+  addRecentSearch: (term: string) => void;
+  removeRecentSearch: (term: string) => void;
+  clearRecentSearches: () => void;
+  getAnimeBySlug: (slug: string) => Anime | undefined;
+  cacheExternalAnime: (items: Anime | Anime[]) => void;
+  fetchOrGetAnimeBySlug: (slug: string) => Promise<Anime | undefined>;
+  getEpisodeById: (anime: Anime, episodeId: string) => Episode | undefined;
+  watchlist: WatchlistEntry[];
+  customCollections: string[];
+  watchHistory: WatchHistoryEntry[];
+  videoSourcesMap: Record<string, EpisodeStreamSources>;
+  notifications: AppNotification[];
+  toasts: ToastMessage[];
+  notify: (type: ToastMessage['type'], message: string) => void;
+  dismissToast: (id: string) => void;
+  markNotificationRead: (id: string) => void;
+  markAllNotificationsRead: () => void;
+  getWatchlistEntry: (animeId: string) => WatchlistEntry | undefined;
+  setWatchlistStatus: (
+    animeId: string,
+    status: WatchlistStatus,
+    isFavorite?: boolean,
+    customCollection?: string
+  ) => Promise<void>;
+  setWatchlistCollection: (animeId: string, customCollection: string) => Promise<void>;
+  toggleFavorite: (animeId: string) => Promise<void>;
+  removeFromWatchlist: (animeId: string) => Promise<void>;
+  recordPlaybackProgress: (entry: Omit<WatchHistoryEntry, 'userId' | 'lastWatchedAt'>) => Promise<void>;
+  getEpisodeProgress: (animeId: string, episodeId: string) => WatchHistoryEntry | undefined;
+  saveVideoSourceOverride: (animeId: string, episodeId: string, source: EpisodeStreamSources) => Promise<void>;
+  saveAdminAnime: (anime: Anime) => Promise<void>;
+  deleteAdminAnime: (anime: Anime) => Promise<void>;
+  saveManagedGenres: (genres: string[]) => Promise<void>;
+}
+
+const LOCAL_HISTORY_KEY = 'anix_guest_watch_history_v1';
+const LEGACY_HISTORY_KEY = 'kurohana_guest_watch_history_v1';
+const RECENT_SEARCHES_KEY = 'anix_recent_searches_v1';
+const LEGACY_SEARCHES_KEY = 'kurohana_recent_searches_v1';
+const CACHED_ANILIST_ANIME_KEY = 'anix_cached_anilist_anime_v1';
+
+const INITIAL_NOTIFICATIONS: AppNotification[] = [
+  {
+    id: 'notif-1',
+    title: 'New Simulcast Episode',
+    message: 'Solo Leveling S2E12 "Are You the King of Humans" is streaming in JP Sub & EN Dub.',
+    animeSlug: 'solo-leveling',
+    createdAt: '2h ago',
+    read: false,
+  },
+  {
+    id: 'notif-2',
+    title: 'Anime Movie Spotlight',
+    message: 'Demon Slayer: Mugen Train is available in 1080p with Japanese Audio & English Dub.',
+    animeSlug: 'demon-slayer-mugen-train',
+    createdAt: '1d ago',
+    read: false,
+  },
+];
+
+const LibraryContext = createContext<LibraryContextValue | null>(null);
+
+export function LibraryProvider({ children }: { children: React.ReactNode }) {
+  const { firebaseUser } = useAuth();
+  const [catalogOverrides, setCatalogOverrides] = useState<Anime[]>([]);
+  const [managedGenres, setManagedGenres] = useState<string[] | null>(null);
+  const [watchlist, setWatchlist] = useState<WatchlistEntry[]>([]);
+  const [watchHistory, setWatchHistory] = useState<WatchHistoryEntry[]>(() => {
+    try {
+      const raw =
+        localStorage.getItem(LOCAL_HISTORY_KEY) || localStorage.getItem(LEGACY_HISTORY_KEY);
+      if (raw) return JSON.parse(raw) as WatchHistoryEntry[];
+    } catch {
+      // ignore storage errors
+    }
+    return [];
+  });
+  const [recentSearches, setRecentSearches] = useState<string[]>(() => {
+    try {
+      const raw =
+        localStorage.getItem(RECENT_SEARCHES_KEY) || localStorage.getItem(LEGACY_SEARCHES_KEY);
+      if (raw) return JSON.parse(raw) as string[];
+    } catch {
+      // ignore
+    }
+    return [];
+  });
+  const [cachedExternalAnime, setCachedExternalAnime] = useState<Record<string, Anime>>(() => {
+    try {
+      const raw = localStorage.getItem(CACHED_ANILIST_ANIME_KEY);
+      if (raw) return JSON.parse(raw) as Record<string, Anime>;
+    } catch {
+      // ignore
+    }
+    return {};
+  });
+  const [videoSourcesMap, setVideoSourcesMap] = useState<Record<string, EpisodeStreamSources>>({});
+  const [notifications, setNotifications] = useState<AppNotification[]>(INITIAL_NOTIFICATIONS);
+  const [toasts, setToasts] = useState<ToastMessage[]>([]);
+
+  const notify = useCallback((type: ToastMessage['type'], message: string) => {
+    const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    setToasts((prev) => [...prev.slice(-3), { id, type, message }]);
+    window.setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 4000);
+  }, []);
+
+  const dismissToast = useCallback((id: string) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
+  const markNotificationRead = useCallback((id: string) => {
+    setNotifications((prev) => prev.map((n) => (n.id === id ? { ...n, read: true } : n)));
+  }, []);
+
+  const markAllNotificationsRead = useCallback(() => {
+    setNotifications((prev) => prev.map((n) => ({ ...n, read: true })));
+  }, []);
+
+  const addRecentSearch = useCallback((term: string) => {
+    const clean = term.trim().slice(0, 64);
+    if (!clean) return;
+    setRecentSearches((prev) => {
+      const next = [clean, ...prev.filter((t) => t.toLowerCase() !== clean.toLowerCase())].slice(
+        0,
+        8
+      );
+      try {
+        localStorage.setItem(RECENT_SEARCHES_KEY, JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  }, []);
+
+  const removeRecentSearch = useCallback((term: string) => {
+    setRecentSearches((prev) => {
+      const next = prev.filter((t) => t !== term);
+      try {
+        localStorage.setItem(RECENT_SEARCHES_KEY, JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  }, []);
+
+  const clearRecentSearches = useCallback(() => {
+    setRecentSearches([]);
+    try {
+      localStorage.removeItem(RECENT_SEARCHES_KEY);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  // Subscribe globally to live Admin-managed anime catalog, genres, and video sources
+  useEffect(() => {
+    const unsubCatalog = subscribeAnimeCatalogOverrides(
+      (items) => setCatalogOverrides(items),
+      () => {
+        // Non-fatal fallback to bundled catalog
+      }
+    );
+    const unsubSettings = subscribeSiteCatalogSettings(
+      (genres) => setManagedGenres(genres),
+      () => {
+        // Non-fatal fallback to default ALL_GENRES
+      }
+    );
+    const unsubSources = subscribeVideoSources(
+      (map) => setVideoSourcesMap(map),
+      () => {
+        // Non-fatal fallback to bundled catalog sources
+      }
+    );
+
+    return () => {
+      unsubCatalog();
+      unsubSettings();
+      unsubSources();
+    };
+  }, []);
+
+  // Subscribe to authenticated user's Watchlist and Watch History
+  useEffect(() => {
+    if (!firebaseUser) {
+      setWatchlist([]);
+      try {
+        const raw =
+          localStorage.getItem(LOCAL_HISTORY_KEY) || localStorage.getItem(LEGACY_HISTORY_KEY);
+        setWatchHistory(raw ? (JSON.parse(raw) as WatchHistoryEntry[]) : []);
+      } catch {
+        setWatchHistory([]);
+      }
+      return;
+    }
+
+    const unsubWatchlist = subscribeWatchlist(firebaseUser.uid, (items) => {
+      setWatchlist(items);
+    });
+    const unsubHistory = subscribeWatchHistory(firebaseUser.uid, (items) => {
+      setWatchHistory(items);
+    });
+
+    return () => {
+      unsubWatchlist();
+      unsubHistory();
+    };
+  }, [firebaseUser]);
+
+  const catalog = useMemo(
+    () => mergeCatalogWithOverrides(ANIME_CATALOGUE, catalogOverrides),
+    [catalogOverrides]
+  );
+
+  const allKnownAnime = useMemo(() => {
+    const existingIds = new Set(catalog.map((a) => a.id));
+    const extras = Object.values(cachedExternalAnime).filter((a) => !existingIds.has(a.id));
+    return [...catalog, ...extras];
+  }, [catalog, cachedExternalAnime]);
+
+  const cacheExternalAnime = useCallback((items: Anime | Anime[]) => {
+    const list = Array.isArray(items) ? items : [items];
+    if (list.length === 0) return;
+    setCachedExternalAnime((prev) => {
+      const next = { ...prev };
+      let changed = false;
+      for (const item of list) {
+        if (!item?.id) continue;
+        if (!next[item.id] || next[item.id].title !== item.title) {
+          next[item.id] = item;
+          changed = true;
+        }
+      }
+      if (!changed) return prev;
+      const entries = Object.entries(next);
+      const trimmed =
+        entries.length > 100 ? Object.fromEntries(entries.slice(entries.length - 100)) : next;
+      try {
+        localStorage.setItem(CACHED_ANILIST_ANIME_KEY, JSON.stringify(trimmed));
+      } catch {
+        // ignore storage quota errors
+      }
+      return trimmed;
+    });
+  }, []);
+
+  const heroFeaturedAnime = useMemo(() => {
+    const explicitlyFeatured = catalog.filter((a) => a.isFeatured);
+    if (explicitlyFeatured.length > 0) return explicitlyFeatured;
+    const fallback = HERO_FEATURED_IDS.map((id) => catalog.find((a) => a.id === id)).filter(
+      (a): a is Anime => Boolean(a)
+    );
+    return fallback.length > 0 ? fallback : catalog.slice(0, 4);
+  }, [catalog]);
+
+  const activeGenres = useMemo(() => {
+    if (managedGenres && managedGenres.length > 0) {
+      return ['All', ...managedGenres.filter((g) => g.toLowerCase() !== 'all')];
+    }
+    const extraFromCatalog = new Set<string>();
+    for (const item of catalog) {
+      for (const g of item.genres) {
+        if (!ALL_GENRES.some((base) => base.toLowerCase() === g.toLowerCase())) {
+          extraFromCatalog.add(g);
+        }
+      }
+    }
+    return [...ALL_GENRES, ...Array.from(extraFromCatalog).sort()];
+  }, [managedGenres, catalog]);
+
+  const customCollections = useMemo(() => {
+    const names = new Set<string>();
+    for (const w of watchlist) {
+      if (w.customCollection && w.customCollection.trim()) {
+        names.add(w.customCollection.trim());
+      }
+    }
+    return Array.from(names).sort();
+  }, [watchlist]);
+
+  const getAnimeBySlug = useCallback(
+    (slug: string) => {
+      const anilistId = parseAniListRouteId(slug);
+      return (
+        catalog.find(
+          (a) =>
+            a.slug === slug ||
+            a.id === slug ||
+            (anilistId !== null && a.anilistId === anilistId)
+        ) ||
+        cachedExternalAnime[slug] ||
+        Object.values(cachedExternalAnime).find(
+          (a) => a.slug === slug || (anilistId !== null && a.anilistId === anilistId)
+        )
+      );
+    },
+    [catalog, cachedExternalAnime]
+  );
+
+  const fetchOrGetAnimeBySlug = useCallback(
+    async (slug: string): Promise<Anime | undefined> => {
+      const existing = getAnimeBySlug(slug);
+      if (existing) return existing;
+
+      const anilistId = parseAniListRouteId(slug);
+      if (!anilistId) return undefined;
+
+      try {
+        const result = await fetchAniListJson<{ media?: AniListMediaResult | null }>(
+          `/api/anilist/media?id=${anilistId}&type=ANIME`
+        );
+        if (!result.ok || !result.data?.media) return undefined;
+        const mapped = mapAniListMediaToAnime(result.data.media);
+        cacheExternalAnime(mapped);
+        return mapped;
+      } catch {
+        return undefined;
+      }
+    },
+    [getAnimeBySlug, cacheExternalAnime]
+  );
+
+  const getEpisodeById = useCallback(
+    (anime: Anime, episodeId: string) => getEpisodeFromAnime(anime, episodeId),
+    []
+  );
+
+  const getWatchlistEntry = useCallback(
+    (animeId: string) => watchlist.find((w) => w.animeId === animeId),
+    [watchlist]
+  );
+
+  const setWatchlistStatus = useCallback(
+    async (
+      animeId: string,
+      status: WatchlistStatus,
+      isFavorite?: boolean,
+      customCollection?: string
+    ) => {
+      if (!firebaseUser) {
+        notify('info', 'Please sign in to save anime to My List.');
+        return;
+      }
+      const existing = watchlist.find((w) => w.animeId === animeId);
+      const nextFav = typeof isFavorite === 'boolean' ? isFavorite : existing?.isFavorite ?? false;
+      const nextCollection =
+        customCollection !== undefined ? customCollection : existing?.customCollection;
+      await upsertWatchlistEntry(firebaseUser.uid, animeId, status, nextFav, nextCollection);
+      notify('success', 'Updated My List.');
+    },
+    [firebaseUser, watchlist, notify]
+  );
+
+  const setWatchlistCollection = useCallback(
+    async (animeId: string, customCollection: string) => {
+      if (!firebaseUser) {
+        notify('info', 'Please sign in to organize collections.');
+        return;
+      }
+      const existing = watchlist.find((w) => w.animeId === animeId);
+      await upsertWatchlistEntry(
+        firebaseUser.uid,
+        animeId,
+        existing?.status ?? 'plan_to_watch',
+        existing?.isFavorite ?? false,
+        customCollection
+      );
+      notify(
+        'success',
+        customCollection.trim()
+          ? `Added to "${customCollection.trim()}".`
+          : 'Removed from custom collection.'
+      );
+    },
+    [firebaseUser, watchlist, notify]
+  );
+
+  const toggleFavorite = useCallback(
+    async (animeId: string) => {
+      if (!firebaseUser) {
+        notify('info', 'Please sign in to favourite anime.');
+        return;
+      }
+      const existing = watchlist.find((w) => w.animeId === animeId);
+      const nextFav = !(existing?.isFavorite ?? false);
+      const status = existing?.status ?? 'plan_to_watch';
+      await upsertWatchlistEntry(
+        firebaseUser.uid,
+        animeId,
+        status,
+        nextFav,
+        existing?.customCollection
+      );
+      notify('success', nextFav ? 'Added to Favourites.' : 'Removed from Favourites.');
+    },
+    [firebaseUser, watchlist, notify]
+  );
+
+  const removeFromWatchlist = useCallback(
+    async (animeId: string) => {
+      if (!firebaseUser) return;
+      await removeWatchlistEntry(firebaseUser.uid, animeId);
+      notify('info', 'Removed from My List.');
+    },
+    [firebaseUser, notify]
+  );
+
+  const recordPlaybackProgress = useCallback(
+    async (entry: Omit<WatchHistoryEntry, 'userId' | 'lastWatchedAt'>) => {
+      const now = Date.now();
+      if (!firebaseUser) {
+        setWatchHistory((prev) => {
+          const filtered = prev.filter(
+            (h) => !(h.animeId === entry.animeId && h.episodeId === entry.episodeId)
+          );
+          const next: WatchHistoryEntry[] = [
+            { ...entry, userId: 'guest', lastWatchedAt: now },
+            ...filtered,
+          ].slice(0, 40);
+          try {
+            localStorage.setItem(LOCAL_HISTORY_KEY, JSON.stringify(next));
+          } catch {
+            // ignore
+          }
+          return next;
+        });
+        return;
+      }
+
+      await saveWatchProgress({
+        ...entry,
+        userId: firebaseUser.uid,
+      });
+    },
+    [firebaseUser]
+  );
+
+  const getEpisodeProgress = useCallback(
+    (animeId: string, episodeId: string) =>
+      watchHistory.find((h) => h.animeId === animeId && h.episodeId === episodeId),
+    [watchHistory]
+  );
+
+  const saveVideoSourceOverride = useCallback(
+    async (animeId: string, episodeId: string, source: EpisodeStreamSources) => {
+      if (!firebaseUser) {
+        notify('error', 'Admin authentication required.');
+        return;
+      }
+      await saveAuthorizedVideoSource({
+        animeId,
+        episodeId,
+        updatedBy: firebaseUser.uid,
+        source,
+      });
+      notify('success', 'Authorized video source saved.');
+    },
+    [firebaseUser, notify]
+  );
+
+  const saveAdminAnime = useCallback(
+    async (anime: Anime) => {
+      if (!firebaseUser) {
+        notify('error', 'Admin authentication required.');
+        return;
+      }
+      await saveAnimeCatalogItem({ ...anime, deleted: false }, firebaseUser.uid);
+      notify('success', `Published updates for "${anime.title}".`);
+    },
+    [firebaseUser, notify]
+  );
+
+  const deleteAdminAnime = useCallback(
+    async (anime: Anime) => {
+      if (!firebaseUser) {
+        notify('error', 'Admin authentication required.');
+        return;
+      }
+      await saveAnimeCatalogItem({ ...anime, deleted: true, isFeatured: false }, firebaseUser.uid);
+      notify('info', `Removed "${anime.title}" from the public catalog.`);
+    },
+    [firebaseUser, notify]
+  );
+
+  const saveManagedGenres = useCallback(
+    async (genres: string[]) => {
+      if (!firebaseUser) {
+        notify('error', 'Admin authentication required.');
+        return;
+      }
+      await saveSiteGenres(genres, firebaseUser.uid);
+      notify('success', 'Platform genres updated.');
+    },
+    [firebaseUser, notify]
+  );
+
+  return (
+    <LibraryContext.Provider
+      value={{
+        catalog,
+        allKnownAnime,
+        heroFeaturedAnime,
+        activeGenres,
+        recentSearches,
+        addRecentSearch,
+        removeRecentSearch,
+        clearRecentSearches,
+        getAnimeBySlug,
+        cacheExternalAnime,
+        fetchOrGetAnimeBySlug,
+        getEpisodeById,
+        watchlist,
+        customCollections,
+        watchHistory,
+        videoSourcesMap,
+        notifications,
+        toasts,
+        notify,
+        dismissToast,
+        markNotificationRead,
+        markAllNotificationsRead,
+        getWatchlistEntry,
+        setWatchlistStatus,
+        setWatchlistCollection,
+        toggleFavorite,
+        removeFromWatchlist,
+        recordPlaybackProgress,
+        getEpisodeProgress,
+        saveVideoSourceOverride,
+        saveAdminAnime,
+        deleteAdminAnime,
+        saveManagedGenres,
+      }}
+    >
+      {children}
+    </LibraryContext.Provider>
+  );
+}
+
+export function useLibrary(): LibraryContextValue {
+  const ctx = useContext(LibraryContext);
+  if (!ctx) throw new Error('useLibrary must be used inside LibraryProvider');
+  return ctx;
+}

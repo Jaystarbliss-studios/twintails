@@ -1,0 +1,520 @@
+import type {
+  Anime,
+  AnimeReview,
+  BrowseFilters,
+  DiscoverCategoryTab,
+  Episode,
+  WatchHistoryEntry,
+  WatchlistEntry,
+} from '../types/anime';
+
+export const COMPLETION_THRESHOLD_RATIO = 0.85;
+
+export const DEFAULT_BROWSE_FILTERS: BrowseFilters = {
+  query: '',
+  genre: 'All',
+  year: 'All',
+  minRating: 0,
+  popularityTier: 'all',
+  type: 'all',
+  airingStatus: 'all',
+  audioFilter: 'all',
+  sortBy: 'popular',
+  categoryTab: 'all',
+};
+
+export function mergeCatalogWithOverrides(
+  baseCatalog: Anime[],
+  overrides: Anime[]
+): Anime[] {
+  const overrideMap = new Map(overrides.map((item) => [item.id, item]));
+  const merged: Anime[] = [];
+
+  for (const base of baseCatalog) {
+    const ov = overrideMap.get(base.id);
+    if (ov) {
+      if (ov.deleted) continue;
+      merged.push({
+        ...base,
+        ...ov,
+        genres: ov.genres && ov.genres.length > 0 ? ov.genres : base.genres,
+        collections: ov.collections ? ov.collections : base.collections,
+        seasons: ov.seasons && ov.seasons.length > 0 ? ov.seasons : base.seasons,
+        similarIds: ov.similarIds ? ov.similarIds : base.similarIds,
+      });
+      overrideMap.delete(base.id);
+    } else {
+      merged.push(base);
+    }
+  }
+
+  for (const extra of overrideMap.values()) {
+    if (!extra.deleted) {
+      merged.push(extra);
+    }
+  }
+
+  return merged;
+}
+
+export function getCatalogByDiscoverTab(
+  catalogue: Anime[],
+  tab: DiscoverCategoryTab
+): Anime[] {
+  switch (tab) {
+    case 'trending':
+      return catalogue
+        .filter((a) => a.isTrending || a.collections.includes('trending'))
+        .sort((a, b) => b.popularityScore - a.popularityScore);
+    case 'popular':
+      return [...catalogue].sort((a, b) => b.popularityScore - a.popularityScore);
+    case 'latest':
+      return [...catalogue].sort(
+        (a, b) =>
+          (b.isNewRelease ? 1 : 0) - (a.isNewRelease ? 1 : 0) ||
+          b.releaseYear - a.releaseYear ||
+          b.popularityScore - a.popularityScore
+      );
+    case 'upcoming':
+      return catalogue.filter((a) => a.airingStatus === 'Upcoming');
+    case 'completed':
+      return catalogue
+        .filter((a) => a.airingStatus === 'Finished Airing')
+        .sort((a, b) => b.popularityScore - a.popularityScore);
+    case 'movies':
+      return catalogue.filter((a) => a.type === 'Movie');
+    case 'series':
+      return catalogue.filter((a) => a.type === 'TV Series' || a.type === 'OVA');
+    case 'top_rated':
+      return [...catalogue].sort(
+        (a, b) => b.communityRating - a.communityRating || b.ratingCount - a.ratingCount
+      );
+    case 'most_watched':
+      return [...catalogue].sort(
+        (a, b) => (b.watchCount ?? b.ratingCount * 150) - (a.watchCount ?? a.ratingCount * 150)
+      );
+    case 'dubbed':
+      return catalogue
+        .filter((a) => Boolean(a.hasDub))
+        .sort((a, b) => b.popularityScore - a.popularityScore);
+    case 'classics':
+      return catalogue
+        .filter((a) => a.collections.includes('classic') || a.releaseYear <= 2014)
+        .sort((a, b) => b.communityRating - a.communityRating || a.releaseYear - b.releaseYear);
+    case 'hidden_gems':
+      return catalogue
+        .filter((a) => a.collections.includes('hidden_gems') || a.popularityScore < 76)
+        .sort((a, b) => b.communityRating - a.communityRating);
+    case 'all':
+    default:
+      return catalogue;
+  }
+}
+
+export function filterAndSortAnime(catalogue: Anime[], filters: BrowseFilters): Anime[] {
+  const normalizedQuery = filters.query.trim().toLowerCase();
+  const baseList =
+    filters.categoryTab && filters.categoryTab !== 'all'
+      ? getCatalogByDiscoverTab(catalogue, filters.categoryTab)
+      : catalogue;
+
+  const filtered = baseList.filter((item) => {
+    if (normalizedQuery) {
+      const matchesTitle = item.title.toLowerCase().includes(normalizedQuery);
+      const matchesAlt = item.alternativeTitle.toLowerCase().includes(normalizedQuery);
+      const matchesGenre = item.genres.some((g) => g.toLowerCase().includes(normalizedQuery));
+      const matchesStudio = item.studio.toLowerCase().includes(normalizedQuery);
+      if (!matchesTitle && !matchesAlt && !matchesGenre && !matchesStudio) {
+        return false;
+      }
+    }
+
+    if (filters.genre && filters.genre !== 'All') {
+      if (!item.genres.some((g) => g.toLowerCase() === filters.genre.toLowerCase())) {
+        return false;
+      }
+    }
+
+    if (filters.year && filters.year !== 'All') {
+      if (filters.year === 'Classic') {
+        if (item.releaseYear >= 2020) return false;
+      } else if (String(item.releaseYear) !== filters.year) {
+        return false;
+      }
+    }
+
+    if (filters.minRating > 0 && item.communityRating < filters.minRating) {
+      return false;
+    }
+
+    if (filters.popularityTier === 'top50' && item.popularityScore < 88) {
+      return false;
+    }
+    if (
+      filters.popularityTier === 'rising' &&
+      (item.popularityScore < 75 || item.popularityScore >= 88)
+    ) {
+      return false;
+    }
+    if (filters.popularityTier === 'cult' && item.popularityScore >= 75) {
+      return false;
+    }
+
+    if (filters.type !== 'all') {
+      if (filters.type === 'series') {
+        if (item.type !== 'TV Series' && item.type !== 'OVA') return false;
+      } else if (item.type !== filters.type) {
+        return false;
+      }
+    }
+
+    if (filters.airingStatus !== 'all' && item.airingStatus !== filters.airingStatus) {
+      return false;
+    }
+
+    if (filters.audioFilter === 'dub' && !item.hasDub) {
+      return false;
+    }
+    if (filters.audioFilter === 'sub' && item.hasSub === false) {
+      return false;
+    }
+
+    return true;
+  });
+
+  const sorted = [...filtered];
+  switch (filters.sortBy) {
+    case 'alphabetical':
+      sorted.sort((a, b) => a.title.localeCompare(b.title));
+      break;
+    case 'newest':
+      sorted.sort((a, b) => b.releaseYear - a.releaseYear || b.popularityScore - a.popularityScore);
+      break;
+    case 'rating':
+      sorted.sort((a, b) => b.communityRating - a.communityRating || b.ratingCount - a.ratingCount);
+      break;
+    case 'most_watched':
+      sorted.sort(
+        (a, b) => (b.watchCount ?? b.ratingCount * 150) - (a.watchCount ?? a.ratingCount * 150)
+      );
+      break;
+    case 'popular':
+    default:
+      if (!filters.categoryTab || filters.categoryTab === 'all') {
+        sorted.sort(
+          (a, b) => b.popularityScore - a.popularityScore || b.communityRating - a.communityRating
+        );
+      }
+      break;
+  }
+
+  return sorted;
+}
+
+export function getSearchSuggestions(catalogue: Anime[], query: string, limit = 6): Anime[] {
+  const q = query.trim().toLowerCase();
+  if (!q) return [];
+  return catalogue
+    .filter(
+      (a) =>
+        a.title.toLowerCase().includes(q) ||
+        a.alternativeTitle.toLowerCase().includes(q) ||
+        a.genres.some((g) => g.toLowerCase().includes(q)) ||
+        a.studio.toLowerCase().includes(q)
+    )
+    .sort((a, b) => {
+      const aStarts = a.title.toLowerCase().startsWith(q) ? 1 : 0;
+      const bStarts = b.title.toLowerCase().startsWith(q) ? 1 : 0;
+      if (aStarts !== bStarts) return bStarts - aStarts;
+      return b.popularityScore - a.popularityScore;
+    })
+    .slice(0, limit);
+}
+
+export type CardStatusBadge = 'NEW' | 'TRENDING' | 'HD';
+
+export function getCardBadges(anime: Anime): CardStatusBadge[] {
+  const badges: CardStatusBadge[] = [];
+  if (anime.isTrending || anime.collections.includes('trending')) {
+    badges.push('TRENDING');
+  }
+  if (
+    anime.isNewRelease ||
+    anime.collections.includes('new_episodes') ||
+    (anime.releaseYear >= 2026 && anime.airingStatus !== 'Upcoming')
+  ) {
+    badges.push('NEW');
+  }
+  const hasPlayableStream = anime.seasons.some((s) =>
+    s.episodes.some((ep) => ep.sources.sourceType !== 'unavailable')
+  );
+  if ((anime.isHD ?? hasPlayableStream) && badges.length < 2) {
+    badges.push('HD');
+  }
+  return badges.slice(0, 2);
+}
+
+export function getPersonalizedRecommendations(
+  catalogue: Anime[],
+  watchHistory: WatchHistoryEntry[],
+  watchlist: WatchlistEntry[],
+  limit = 10
+): { items: Anime[]; reason: string } {
+  const animeMap = new Map(catalogue.map((a) => [a.id, a]));
+  const genreWeights = new Map<string, number>();
+  const studioWeights = new Map<string, number>();
+  const watchedOrSavedIds = new Set<string>();
+
+  for (const h of watchHistory) {
+    const a = animeMap.get(h.animeId);
+    if (!a) continue;
+    watchedOrSavedIds.add(a.id);
+    const weight = h.completed ? 3 : 2;
+    for (const g of a.genres) {
+      genreWeights.set(g, (genreWeights.get(g) ?? 0) + weight);
+    }
+    studioWeights.set(a.studio, (studioWeights.get(a.studio) ?? 0) + 1.5);
+  }
+
+  for (const w of watchlist) {
+    if (w.status === 'dropped') continue;
+    const a = animeMap.get(w.animeId);
+    if (!a) continue;
+    watchedOrSavedIds.add(a.id);
+    const weight = w.isFavorite ? 4 : 2;
+    for (const g of a.genres) {
+      genreWeights.set(g, (genreWeights.get(g) ?? 0) + weight);
+    }
+    studioWeights.set(a.studio, (studioWeights.get(a.studio) ?? 0) + 1);
+  }
+
+  if (genreWeights.size === 0) {
+    const fallback = catalogue
+      .filter((a) => a.collections.includes('recommended') || a.communityRating >= 8.8)
+      .sort((a, b) => b.communityRating - a.communityRating || b.popularityScore - a.popularityScore)
+      .slice(0, limit);
+    return {
+      items: fallback,
+      reason: 'Curated by Origin X editors — watch or save anime to personalize picks',
+    };
+  }
+
+  const topGenres = Array.from(genreWeights.entries())
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 2)
+    .map(([g]) => g);
+
+  const scored = catalogue
+    .map((anime) => {
+      let affinity = 0;
+      for (const g of anime.genres) {
+        affinity += genreWeights.get(g) ?? 0;
+      }
+      affinity += studioWeights.get(anime.studio) ?? 0;
+      const unseenBonus = watchedOrSavedIds.has(anime.id) ? 0 : 25;
+      const qualityScore = anime.communityRating * 0.6 + anime.popularityScore * 0.04;
+      return {
+        anime,
+        score: affinity * 3 + unseenBonus + qualityScore,
+      };
+    })
+    .sort((a, b) => b.score - a.score)
+    .slice(0, limit)
+    .map((entry) => entry.anime);
+
+  return {
+    items: scored,
+    reason: `Tailored to your interest in ${topGenres.join(' & ')}`,
+  };
+}
+
+export function isEpisodeCompleted(
+  positionSeconds: number,
+  durationSeconds: number,
+  threshold = COMPLETION_THRESHOLD_RATIO
+): boolean {
+  if (durationSeconds <= 0 || positionSeconds < 0) return false;
+  const clampedPosition = Math.min(positionSeconds, durationSeconds);
+  return clampedPosition / durationSeconds >= threshold;
+}
+
+export function formatDuration(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds < 0) return '0:00';
+  const total = Math.floor(seconds);
+  const hrs = Math.floor(total / 3600);
+  const mins = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  if (hrs > 0) {
+    return `${hrs}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  }
+  return `${mins}:${String(secs).padStart(2, '0')}`;
+}
+
+export function formatRemainingTime(positionSeconds: number, durationSeconds: number): string {
+  const remaining = Math.max(0, Math.floor(durationSeconds - positionSeconds));
+  if (remaining === 0) return 'Finished';
+  if (remaining < 60) return `${remaining}s left`;
+  const mins = Math.ceil(remaining / 60);
+  if (mins >= 60) {
+    const hrs = Math.floor(mins / 60);
+    const remMins = mins % 60;
+    return `${hrs}h ${remMins}m left`;
+  }
+  return `${mins}m left`;
+}
+
+export function computeCommunityRatingStats(
+  baseRating: number,
+  baseCount: number,
+  reviews: AnimeReview[]
+): { averageRating: number; totalCount: number } {
+  if (reviews.length === 0) {
+    return {
+      averageRating: Number(baseRating.toFixed(1)),
+      totalCount: baseCount,
+    };
+  }
+  const userSum = reviews.reduce((acc, r) => acc + r.rating, 0);
+  const totalCount = baseCount + reviews.length;
+  const totalSum = baseRating * baseCount + userSum;
+  return {
+    averageRating: Number((totalSum / totalCount).toFixed(1)),
+    totalCount,
+  };
+}
+
+export function validateReviewInput(input: {
+  rating: number;
+  title: string;
+  body: string;
+}): string | null {
+  if (!Number.isInteger(input.rating) || input.rating < 1 || input.rating > 10) {
+    return 'Please select a score between 1 and 10.';
+  }
+  const trimmedTitle = input.title.trim();
+  if (trimmedTitle.length < 1 || trimmedTitle.length > 120) {
+    return 'Review headline must be between 1 and 120 characters.';
+  }
+  const trimmedBody = input.body.trim();
+  if (trimmedBody.length < 10) {
+    return 'Review must be at least 10 characters long.';
+  }
+  if (trimmedBody.length > 2000) {
+    return 'Review cannot exceed 2000 characters.';
+  }
+  return null;
+}
+
+export function validateAuthCredentials(input: {
+  mode: 'login' | 'register' | 'reset';
+  email: string;
+  password?: string;
+  displayName?: string;
+}): string | null {
+  const email = input.email.trim();
+  if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    return 'Please enter a valid email address.';
+  }
+  if (input.mode === 'reset') return null;
+
+  const password = input.password ?? '';
+  if (password.length < 6) {
+    return 'Password must be at least 6 characters.';
+  }
+
+  if (input.mode === 'register') {
+    const name = (input.displayName ?? '').trim();
+    if (name.length < 2 || name.length > 60) {
+      return 'Display name must be between 2 and 60 characters.';
+    }
+  }
+  return null;
+}
+
+export interface ContinueWatchingItem {
+  anime: Anime;
+  episode: Episode;
+  history: WatchHistoryEntry;
+  progressPercent: number;
+}
+
+export function getContinueWatchingItems(
+  historyEntries: WatchHistoryEntry[],
+  catalogue: Anime[]
+): ContinueWatchingItem[] {
+  const animeMap = new Map(catalogue.map((a) => [a.id, a]));
+  const sorted = [...historyEntries].sort((a, b) => b.lastWatchedAt - a.lastWatchedAt);
+
+  const seenAnime = new Set<string>();
+  const items: ContinueWatchingItem[] = [];
+
+  for (const entry of sorted) {
+    if (seenAnime.has(entry.animeId)) continue;
+    const anime = animeMap.get(entry.animeId);
+    if (!anime) continue;
+
+    const allEpisodes = anime.seasons.flatMap((s) => s.episodes);
+    const episode = allEpisodes.find((ep) => ep.id === entry.episodeId);
+    if (!episode) continue;
+
+    if (!entry.completed && entry.positionSeconds > 0) {
+      seenAnime.add(entry.animeId);
+      const duration = entry.durationSeconds > 0 ? entry.durationSeconds : episode.durationSeconds;
+      const progressPercent = Math.min(
+        100,
+        Math.max(2, Math.round((entry.positionSeconds / duration) * 100))
+      );
+      items.push({
+        anime,
+        episode,
+        history: entry,
+        progressPercent,
+      });
+    }
+  }
+
+  return items;
+}
+
+export function findAdjacentEpisodes(
+  anime: Anime,
+  currentEpisodeId: string
+): { previous: Episode | null; next: Episode | null; current: Episode | null } {
+  const all = anime.seasons
+    .slice()
+    .sort((a, b) => a.seasonNumber - b.seasonNumber)
+    .flatMap((s) => s.episodes.slice().sort((a, b) => a.episodeNumber - b.episodeNumber));
+
+  const idx = all.findIndex((ep) => ep.id === currentEpisodeId);
+  if (idx === -1) return { previous: null, next: null, current: null };
+
+  return {
+    previous: idx > 0 ? all[idx - 1] : null,
+    current: all[idx],
+    next: idx < all.length - 1 ? all[idx + 1] : null,
+  };
+}
+
+export function normalizeEmbedUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    const host = parsed.hostname.toLowerCase();
+    if (host.includes('youtube.com')) {
+      if (parsed.pathname.startsWith('/embed/')) return parsed.toString();
+      const v = parsed.searchParams.get('v');
+      if (v) return `https://www.youtube.com/embed/${encodeURIComponent(v)}?rel=0`;
+      const shorts = parsed.pathname.match(/^\/shorts\/([a-zA-Z0-9_-]+)/);
+      if (shorts) return `https://www.youtube.com/embed/${shorts[1]}?rel=0`;
+    }
+    if (host === 'youtu.be') {
+      const id = parsed.pathname.replace(/^\/+/, '').split('/')[0];
+      if (id) return `https://www.youtube.com/embed/${encodeURIComponent(id)}?rel=0`;
+    }
+    return parsed.toString();
+  } catch {
+    return trimmed;
+  }
+}
+
