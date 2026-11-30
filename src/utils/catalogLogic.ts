@@ -440,8 +440,10 @@ export interface ContinueWatchingItem {
 
 export function getContinueWatchingItems(
   historyEntries: WatchHistoryEntry[],
-  catalogue: Anime[]
+  catalogue: Anime[],
+  options?: { includeCompleted?: boolean; limit?: number }
 ): ContinueWatchingItem[] {
+  const includeCompleted = options?.includeCompleted ?? true;
   const animeMap = new Map(catalogue.map((a) => [a.id, a]));
   const sorted = [...historyEntries].sort((a, b) => b.lastWatchedAt - a.lastWatchedAt);
 
@@ -453,23 +455,89 @@ export function getContinueWatchingItems(
     const anime = animeMap.get(entry.animeId);
     if (!anime) continue;
 
-    const allEpisodes = anime.seasons.flatMap((s) => s.episodes);
-    const episode = allEpisodes.find((ep) => ep.id === entry.episodeId);
-    if (!episode) continue;
+    const allEpisodes = anime.seasons
+      .slice()
+      .sort((a, b) => a.seasonNumber - b.seasonNumber)
+      .flatMap((s) => s.episodes.slice().sort((a, b) => a.episodeNumber - b.episodeNumber));
+
+    let episode =
+      allEpisodes.find((ep) => ep.id === entry.episodeId) ||
+      allEpisodes.find((ep) => ep.episodeNumber === entry.episodeNumber);
+
+    if (!episode && allEpisodes.length > 0) {
+      episode = allEpisodes[0];
+    }
+
+    const resolvedEpisode: Episode = episode ?? {
+      id: entry.episodeId || `${anime.id}-ep-${entry.episodeNumber || 1}`,
+      seasonNumber: 1,
+      episodeNumber: entry.episodeNumber || 1,
+      title: entry.episodeTitle || `Episode ${entry.episodeNumber || 1}`,
+      description: '',
+      durationSeconds: entry.durationSeconds || 1440,
+      airedDate: '',
+      thumbnail: anime.coverImage || anime.posterImage,
+      sources: {
+        sourceType: 'unavailable',
+        url1080p: '',
+        url720p: '',
+        url480p: '',
+        embedUrl: '',
+        licenseNote: '',
+      },
+      subtitles: [],
+    };
 
     if (!entry.completed && entry.positionSeconds > 0) {
       seenAnime.add(entry.animeId);
-      const duration = entry.durationSeconds > 0 ? entry.durationSeconds : episode.durationSeconds;
+      const duration =
+        entry.durationSeconds > 0 ? entry.durationSeconds : resolvedEpisode.durationSeconds || 1440;
       const progressPercent = Math.min(
         100,
-        Math.max(2, Math.round((entry.positionSeconds / duration) * 100))
+        Math.max(2, Math.round((entry.positionSeconds / Math.max(1, duration)) * 100))
       );
       items.push({
         anime,
-        episode,
+        episode: resolvedEpisode,
         history: entry,
         progressPercent,
       });
+    } else if (includeCompleted && (entry.completed || entry.positionSeconds > 0)) {
+      seenAnime.add(entry.animeId);
+      // If user finished this episode and a next episode exists, offer the next episode or show the completed episode
+      const currentIdx = allEpisodes.findIndex((ep) => ep.id === resolvedEpisode.id);
+      const nextEp =
+        entry.completed && currentIdx !== -1 && currentIdx < allEpisodes.length - 1
+          ? allEpisodes[currentIdx + 1]
+          : null;
+
+      if (nextEp) {
+        items.push({
+          anime,
+          episode: nextEp,
+          history: {
+            ...entry,
+            episodeId: nextEp.id,
+            episodeNumber: nextEp.episodeNumber,
+            episodeTitle: nextEp.title,
+            positionSeconds: 0,
+            durationSeconds: nextEp.durationSeconds || entry.durationSeconds || 1440,
+            completed: false,
+          },
+          progressPercent: 4,
+        });
+      } else {
+        items.push({
+          anime,
+          episode: resolvedEpisode,
+          history: entry,
+          progressPercent: 100,
+        });
+      }
+    }
+
+    if (options?.limit && items.length >= options.limit) {
+      break;
     }
   }
 

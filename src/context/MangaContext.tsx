@@ -48,9 +48,9 @@ import {
 } from '../utils/mangaLogic';
 
 export const DEFAULT_READER_SETTINGS: ReaderSettings = {
-  mode: 'single',
+  mode: 'vertical',
   direction: 'rtl',
-  fitMode: 'height',
+  fitMode: 'width',
   zoom: 1,
   theme: 'dark',
 };

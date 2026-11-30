@@ -118,8 +118,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         try {
           const loaded = await ensureUserProfile(user);
           setProfile(loaded);
-        } catch (err) {
-          console.error('Failed to load user profile:', err);
+        } catch {
           setProfile({
             uid: user.uid,
             displayName: user.displayName || user.email?.split('@')[0] || 'Member',

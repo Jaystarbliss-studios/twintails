@@ -15,10 +15,27 @@ interface HomePageProps {
 }
 
 export function HomePage({ onNavigate }: HomePageProps) {
-  const { catalog, allKnownAnime, heroFeaturedAnime, watchHistory, watchlist } = useLibrary();
+  const {
+    catalog,
+    allKnownAnime,
+    heroFeaturedAnime,
+    watchHistory,
+    watchlist,
+    fetchOrGetAnimeBySlug,
+  } = useLibrary();
+
+  React.useEffect(() => {
+    const knownIds = new Set(allKnownAnime.map((a) => a.id));
+    for (const h of watchHistory) {
+      if (!knownIds.has(h.animeId) && h.animeId.startsWith('anilist-')) {
+        knownIds.add(h.animeId);
+        void fetchOrGetAnimeBySlug(h.animeId);
+      }
+    }
+  }, [watchHistory, allKnownAnime, fetchOrGetAnimeBySlug]);
 
   const continueWatching = useMemo(
-    () => getContinueWatchingItems(watchHistory, allKnownAnime),
+    () => getContinueWatchingItems(watchHistory, allKnownAnime, { includeCompleted: true }),
     [watchHistory, allKnownAnime]
   );
 

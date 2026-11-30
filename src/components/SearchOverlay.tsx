@@ -317,7 +317,7 @@ export function SearchOverlay({ open, onClose, onNavigate }: SearchOverlayProps)
                 {loadingLive && (
                   <span className="inline-flex items-center gap-1.5 text-xs text-madder-300 font-mono">
                     <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    <span>Searching AniList...</span>
+                    <span>Searching our library...</span>
                   </span>
                 )}
               </div>

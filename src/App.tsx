@@ -25,6 +25,10 @@ import { MangaHomePage } from './pages/MangaHomePage';
 import { MangaDetailPage } from './pages/MangaDetailPage';
 import { MangaReaderPage } from './pages/MangaReaderPage';
 import { DownloadsPage } from './pages/DownloadsPage';
+import {
+  computeHorizontalWheelScroll,
+  findHorizontalScrollContainer,
+} from './utils/horizontalWheelScroll';
 
 const WATCH_ORIGIN_STORAGE_KEY = 'anix_watch_origin';
 
@@ -81,6 +85,45 @@ function AppShell() {
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  // Global mouse-wheel to horizontal-scroll converter for all horizontal rails & playlists across the app
+  useEffect(() => {
+    const onWheel = (e: WheelEvent) => {
+      if (e.defaultPrevented || e.ctrlKey || e.metaKey) return;
+      const container = findHorizontalScrollContainer(e.target);
+      if (!container) return;
+
+      const deltaY =
+        e.deltaMode === 1
+          ? e.deltaY * 28
+          : e.deltaMode === 2
+            ? e.deltaY * container.clientWidth
+            : e.deltaY;
+      const deltaX =
+        e.deltaMode === 1
+          ? e.deltaX * 28
+          : e.deltaMode === 2
+            ? e.deltaX * container.clientWidth
+            : e.deltaX;
+
+      const conversion = computeHorizontalWheelScroll({
+        deltaX,
+        deltaY,
+        scrollLeft: container.scrollLeft,
+        scrollWidth: container.scrollWidth,
+        clientWidth: container.clientWidth,
+        shiftKey: e.shiftKey,
+      });
+
+      if (conversion.shouldIntercept) {
+        e.preventDefault();
+        container.scrollLeft = conversion.nextScrollLeft;
+      }
+    };
+
+    window.addEventListener('wheel', onWheel, { passive: false });
+    return () => window.removeEventListener('wheel', onWheel);
   }, []);
 
   const navigate = useCallback(

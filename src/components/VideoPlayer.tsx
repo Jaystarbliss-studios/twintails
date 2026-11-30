@@ -81,6 +81,8 @@ export interface VideoPlayerProps {
   fillContainer?: boolean;
   externalVideoRef?: React.RefObject<HTMLVideoElement | null>;
   initialPositionSeconds?: number;
+  videoBrightness?: number;
+  disableInternalClick?: boolean;
   isAdmin?: boolean;
   onManageSource?: () => void;
   onTogglePlay?: () => void;
@@ -154,6 +156,8 @@ export function VideoPlayer({
   fillContainer = false,
   externalVideoRef,
   initialPositionSeconds = 0,
+  videoBrightness = 1,
+  disableInternalClick = false,
   isAdmin = false,
   onManageSource,
   onTogglePlay,
@@ -389,16 +393,19 @@ export function VideoPlayer({
     setLoadingStream(true);
 
     const applyInitialPosition = () => {
+      if (initialSeekDoneRef.current === episodeId) return;
       const targetPos = initialPositionRef.current;
-      if (
-        initialSeekDoneRef.current !== episodeId &&
-        targetPos > 1 &&
-        Number.isFinite(video.duration) &&
-        targetPos < video.duration - 1
-      ) {
-        video.currentTime = targetPos;
+      if (targetPos <= 1) return;
+      if (Number.isFinite(video.duration) && video.duration > 0) {
+        if (targetPos < video.duration - 1) {
+          try {
+            video.currentTime = targetPos;
+          } catch {
+            return;
+          }
+        }
+        initialSeekDoneRef.current = episodeId;
       }
-      initialSeekDoneRef.current = episodeId;
     };
 
     if (offlineRecord.isHls && Hls.isSupported()) {
@@ -407,6 +414,7 @@ export function VideoPlayer({
         loader: OfflineLoader as any,
         enableWorker: false,
         lowLatencyMode: false,
+        startPosition: initialPositionRef.current > 1 ? initialPositionRef.current : -1,
         startFragPrefetch: true,
         backBufferLength: 60,
         maxBufferLength: 45,
@@ -425,6 +433,13 @@ export function VideoPlayer({
         applyInitialPosition();
       });
 
+      hls.on(Hls.Events.LEVEL_LOADED, () => {
+        applyInitialPosition();
+      });
+
+      video.addEventListener('loadedmetadata', applyInitialPosition);
+      video.addEventListener('canplay', applyInitialPosition);
+
       hls.on(Hls.Events.ERROR, (_evt, data) => {
         if (!data.fatal) return;
         if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
@@ -441,6 +456,8 @@ export function VideoPlayer({
       hls.attachMedia(video);
 
       return () => {
+        video.removeEventListener('loadedmetadata', applyInitialPosition);
+        video.removeEventListener('canplay', applyInitialPosition);
         hls.destroy();
         if (hlsRef.current === hls) hlsRef.current = null;
       };
@@ -514,22 +531,26 @@ export function VideoPlayer({
     const isHls = activeSource.isM3U8 || activeSource.url.includes('.m3u8');
 
     const applyInitialPosition = () => {
+      if (initialSeekDoneRef.current === episodeId) return;
       const targetPos = initialPositionRef.current;
-      if (
-        initialSeekDoneRef.current !== episodeId &&
-        targetPos > 1 &&
-        Number.isFinite(video.duration) &&
-        targetPos < video.duration - 1
-      ) {
-        video.currentTime = targetPos;
+      if (targetPos <= 1) return;
+      if (Number.isFinite(video.duration) && video.duration > 0) {
+        if (targetPos < video.duration - 1) {
+          try {
+            video.currentTime = targetPos;
+          } catch {
+            return;
+          }
+        }
+        initialSeekDoneRef.current = episodeId;
       }
-      initialSeekDoneRef.current = episodeId;
     };
 
     if (isHls && Hls.isSupported()) {
       const hls = new Hls({
         enableWorker: true,
         lowLatencyMode: false,
+        startPosition: initialPositionRef.current > 1 ? initialPositionRef.current : -1,
         startFragPrefetch: true,
         backBufferLength: 60,
         maxBufferLength: 45,
@@ -580,6 +601,13 @@ export function VideoPlayer({
         applyInitialPosition();
       });
 
+      hls.on(Hls.Events.LEVEL_LOADED, () => {
+        applyInitialPosition();
+      });
+
+      video.addEventListener('loadedmetadata', applyInitialPosition);
+      video.addEventListener('canplay', applyInitialPosition);
+
       hls.on(Hls.Events.ERROR, (_evt, data) => {
         if (!data.fatal) return;
         if (data.type === Hls.ErrorTypes.NETWORK_ERROR && retryCountsRef.current.network < 1) {
@@ -604,6 +632,8 @@ export function VideoPlayer({
       hls.attachMedia(video);
 
       return () => {
+        video.removeEventListener('loadedmetadata', applyInitialPosition);
+        video.removeEventListener('canplay', applyInitialPosition);
         hls.destroy();
         if (hlsRef.current === hls) {
           hlsRef.current = null;
@@ -629,17 +659,50 @@ export function VideoPlayer({
     };
 
     video.addEventListener('loadedmetadata', onReady);
+    video.addEventListener('canplay', applyInitialPosition);
     video.addEventListener('error', onNativeError);
     video.src = proxiedStreamUrl;
     video.load();
 
     return () => {
       video.removeEventListener('loadedmetadata', onReady);
+      video.removeEventListener('canplay', applyInitialPosition);
       video.removeEventListener('error', onNativeError);
       video.removeAttribute('src');
       video.load();
     };
   }, [offlineRecord, proxiedStreamUrl, activeSource, episodeId, triggerSilentFailover]);
+
+  // Apply late-hydrated Continue Watching timestamp (e.g. after Firestore watchHistory loads)
+  useEffect(() => {
+    const video = localVideoRef.current;
+    if (!video || initialSeekDoneRef.current === episodeId) return;
+    if (!Number.isFinite(initialPositionSeconds) || initialPositionSeconds <= 1) return;
+
+    const tryLateResume = () => {
+      if (initialSeekDoneRef.current === episodeId) return;
+      if (Number.isFinite(video.duration) && video.duration > 0) {
+        if (video.currentTime < 3 && initialPositionSeconds < video.duration - 1) {
+          try {
+            video.currentTime = initialPositionSeconds;
+          } catch {
+            return;
+          }
+        }
+        initialSeekDoneRef.current = episodeId;
+      }
+    };
+
+    if (video.readyState >= 1) {
+      tryLateResume();
+    }
+    video.addEventListener('loadedmetadata', tryLateResume);
+    video.addEventListener('canplay', tryLateResume);
+    return () => {
+      video.removeEventListener('loadedmetadata', tryLateResume);
+      video.removeEventListener('canplay', tryLateResume);
+    };
+  }, [initialPositionSeconds, episodeId]);
 
   // Sync preferredQuality changes from parent or custom selector
   useEffect(() => {
@@ -958,7 +1021,8 @@ export function VideoPlayer({
         poster={poster}
         playsInline
         crossOrigin="anonymous"
-        onClick={handleVideoClick}
+        style={videoBrightness !== 1 ? { filter: `brightness(${videoBrightness})` } : undefined}
+        onClick={disableInternalClick ? undefined : handleVideoClick}
         onLoadedMetadata={(e) => {
           if (Number.isFinite(e.currentTarget.duration)) {
             setLocalDuration(e.currentTarget.duration || 0);
@@ -1009,16 +1073,31 @@ export function VideoPlayer({
 
       {/* Centered Play Button when paused and ready */}
       {!loadingStream && !playerError && !localPlaying && (
-        <button
-          type="button"
-          aria-label="Play video"
-          onClick={handleCenterPlayClick}
-          className="absolute inset-0 z-10 flex items-center justify-center bg-black/25 hover:bg-black/35 transition-colors cursor-pointer border-0"
-        >
-          <span className="w-16 h-16 sm:w-20 sm:h-20 rounded-full bg-madder-600/90 hover:bg-madder-500 text-white flex items-center justify-center shadow-2xl transition-transform hover:scale-105">
+        disableInternalClick ? (
+          <button
+            type="button"
+            aria-label="Play video"
+            onPointerDown={(e) => e.stopPropagation()}
+            onClick={(e) => {
+              e.stopPropagation();
+              handleCenterPlayClick();
+            }}
+            className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 z-10 w-16 h-16 sm:w-20 sm:h-20 rounded-full bg-madder-600/90 hover:bg-madder-500 text-white flex items-center justify-center shadow-2xl transition-transform hover:scale-105 cursor-pointer border-0"
+          >
             <Play className="w-7 h-7 sm:w-8 sm:h-8 fill-current ml-1" />
-          </span>
-        </button>
+          </button>
+        ) : (
+          <button
+            type="button"
+            aria-label="Play video"
+            onClick={handleCenterPlayClick}
+            className="absolute inset-0 z-10 flex items-center justify-center bg-black/25 hover:bg-black/35 transition-colors cursor-pointer border-0"
+          >
+            <span className="w-16 h-16 sm:w-20 sm:h-20 rounded-full bg-madder-600/90 hover:bg-madder-500 text-white flex items-center justify-center shadow-2xl transition-transform hover:scale-105">
+              <Play className="w-7 h-7 sm:w-8 sm:h-8 fill-current ml-1" />
+            </span>
+          </button>
+        )
       )}
 
       {/* Minimal Loading State */}

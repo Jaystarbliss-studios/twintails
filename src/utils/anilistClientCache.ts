@@ -92,7 +92,7 @@ export class AniListResponseCache {
         status: 429,
         data: null,
         rateLimited: true,
-        error: 'AniList rate limit reached. Cooling down briefly before retrying.',
+        error: 'Search is cooling down briefly. Please try again in a moment.',
       };
     }
 
@@ -111,7 +111,7 @@ export class AniListResponseCache {
               status: 429,
               data: null,
               rateLimited: true,
-              error: 'AniList rate limit reached. Showing curated catalog titles while cooling down.',
+              error: 'Showing available library titles while search reconnects.',
             };
           }
           if (!res.ok) {
@@ -119,7 +119,7 @@ export class AniListResponseCache {
               ok: false,
               status: res.status,
               data: null,
-              error: `Live AniList metadata returned HTTP ${res.status}. Showing curated catalog titles.`,
+              error: 'Showing available library titles while catalog sync reconnects.',
             };
           }
           const json = (await res.json()) as T;
@@ -130,7 +130,7 @@ export class AniListResponseCache {
             ok: false,
             status: 502,
             data: null,
-            error: 'Unable to reach live AniList service. Showing curated catalog titles.',
+            error: 'Showing available library titles while catalog reconnects.',
           };
         } finally {
           this.inFlight.delete(url);

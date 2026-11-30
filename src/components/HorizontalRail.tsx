@@ -47,7 +47,7 @@ export function HorizontalRail({
       </div>
 
       <div
-        className="flex items-start gap-2.5 sm:gap-4 overflow-x-auto scrollbar-hide scroll-smooth pb-2"
+        className="flex items-start gap-2.5 sm:gap-4 overflow-x-auto scrollbar-hide pb-2"
       >
         {items.map((anime) => (
           <AnimePosterCard

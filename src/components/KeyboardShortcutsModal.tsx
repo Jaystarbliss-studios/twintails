@@ -38,8 +38,9 @@ export function KeyboardShortcutsModal({ open, onClose }: KeyboardShortcutsModal
 
   const playerShortcuts: ShortcutItem[] = [
     { keys: ['Space', 'or', 'K'], description: 'Toggle video playback (Play / Pause)' },
-    { keys: ['J'], description: 'Seek backward 10 seconds' },
-    { keys: ['L'], description: 'Seek forward 10 seconds' },
+    { keys: ['←', 'or', 'J'], description: 'Rewind 10 seconds (repeat to accumulate)' },
+    { keys: ['→', 'or', 'L'], description: 'Skip forward 10 seconds (repeat to accumulate)' },
+    { keys: ['Hold'], description: 'Press & hold player for temporary 2x speed' },
     { keys: ['M'], description: 'Toggle audio mute' },
     { keys: ['F'], description: 'Toggle player fullscreen' },
   ];

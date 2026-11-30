@@ -64,7 +64,7 @@ export function AniListImporterModal({
         `/api/anilist/search?q=${encodeURIComponent(q)}&type=${type}`
       );
       if (!res.ok) {
-        throw new Error('AniList lookup request failed');
+        throw new Error('Catalog lookup request failed');
       }
       const data = (await res.json()) as { results?: AniListMediaResult[]; error?: string };
       if (data.error) {
@@ -77,7 +77,7 @@ export function AniListImporterModal({
         }
       }
     } catch {
-      setError('Could not reach AniList API service.');
+      setError('Could not reach catalog service.');
     } finally {
       setLoading(false);
     }
@@ -110,9 +110,9 @@ export function AniListImporterModal({
             </div>
             <div>
               <h2 className="text-base font-display font-bold text-white flex items-center gap-2">
-                <span>Import {type === 'ANIME' ? 'Anime' : 'Manga'} from AniList</span>
+                <span>Import {type === 'ANIME' ? 'Anime' : 'Manga'} Metadata</span>
                 <span className="text-[10px] font-mono font-bold text-sky-300">
-                  Official API
+                  TwinTails Catalog
                 </span>
               </h2>
             </div>
@@ -162,7 +162,7 @@ export function AniListImporterModal({
           {results.length === 0 && !loading && !error && (
             <div className="py-16 text-center text-slate-500 text-xs space-y-2">
               <Search className="w-8 h-8 mx-auto text-slate-600" />
-              <p>Type a Japanese or English title above to search the AniList catalog.</p>
+              <p>Type a Japanese or English title above to search the library catalog.</p>
             </div>
           )}
 

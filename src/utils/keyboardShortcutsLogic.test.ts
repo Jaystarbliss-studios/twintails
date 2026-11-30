@@ -31,7 +31,7 @@ describe('keyboardShortcutsLogic', () => {
     );
   });
 
-  it('maps WatchPage playback shortcuts Space, K, J, L, M, F', () => {
+  it('maps WatchPage playback shortcuts Space, K, J, L, ArrowLeft, ArrowRight, M, F', () => {
     const watchPath = '/watch/solo-leveling/sl-s1e1';
     assert.deepEqual(
       resolveGlobalShortcut({ key: ' ', code: 'Space', pathname: watchPath }),
@@ -46,7 +46,15 @@ describe('keyboardShortcutsLogic', () => {
       { action: { type: 'player', command: 'seek_back' } }
     );
     assert.deepEqual(
+      resolveGlobalShortcut({ key: 'ArrowLeft', pathname: watchPath }),
+      { action: { type: 'player', command: 'seek_back' } }
+    );
+    assert.deepEqual(
       resolveGlobalShortcut({ key: 'l', pathname: watchPath }),
+      { action: { type: 'player', command: 'seek_forward' } }
+    );
+    assert.deepEqual(
+      resolveGlobalShortcut({ key: 'ArrowRight', pathname: watchPath }),
       { action: { type: 'player', command: 'seek_forward' } }
     );
     assert.deepEqual(

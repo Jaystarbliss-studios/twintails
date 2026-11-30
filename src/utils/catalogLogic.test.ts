@@ -304,7 +304,7 @@ test('validateReviewInput and validateAuthCredentials enforce schema bounds', ()
   );
 });
 
-test('getContinueWatchingItems excludes completed items and returns latest per anime', () => {
+test('getContinueWatchingItems resolves latest episode per anime and retains recently completed series', () => {
   const history: WatchHistoryEntry[] = [
     {
       userId: 'u1',
@@ -333,6 +333,24 @@ test('getContinueWatchingItems excludes completed items and returns latest per a
   assert.equal(items.length, 1);
   assert.equal(items[0].episode.id, 'ep-2');
   assert.equal(items[0].progressPercent, 50);
+
+  // When an anime's latest watched episode is completed, it stays in Continue Watching
+  const finishedHistory: WatchHistoryEntry[] = [
+    {
+      userId: 'u1',
+      animeId: 'astral-eclipse',
+      episodeId: 'ep-2',
+      episodeNumber: 2,
+      episodeTitle: 'Sakura Ashes',
+      positionSeconds: 1440,
+      durationSeconds: 1440,
+      completed: true,
+      lastWatchedAt: 300,
+    },
+  ];
+  const finishedItems = getContinueWatchingItems(finishedHistory, sampleCatalog);
+  assert.equal(finishedItems.length, 1);
+  assert.equal(finishedItems[0].progressPercent, 100);
 });
 
 test('findAdjacentEpisodes resolves prev and next across episodes', () => {

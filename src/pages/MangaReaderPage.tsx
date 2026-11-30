@@ -6,7 +6,6 @@ import {
   Check,
   ChevronLeft,
   ChevronRight,
-  Columns2,
   Download,
   Home,
   Loader2,
@@ -14,20 +13,16 @@ import {
   Minimize2,
   RefreshCw,
   RotateCcw,
-  Rows3,
   Settings,
-  Square,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
 import { useManga } from '../context/MangaContext';
 import { useOffline } from '../context/OfflineContext';
 import { READER_SHORTCUT_EVENT } from '../hooks/useKeyboardShortcuts';
-import type { Manga, MangaChapter, MangaPage, ReaderMode } from '../types/manga';
+import type { Manga, MangaChapter, MangaPage } from '../types/manga';
 import {
   findAdjacentChapters,
-  getPageStepNavigation,
-  getVisibleSpreadPages,
   sortChapters,
 } from '../utils/mangaLogic';
 import {
@@ -35,8 +30,6 @@ import {
   ROLLING_BATCH_SIZE,
   computeInitialLoadedCount,
   computeNextLoadedCount,
-  computeSlidePreloadIndices,
-  detectHorizontalSwipe,
   fetchChapterPagesCached,
   getCachedChapterPages,
   hasCustomAdminPages,
@@ -63,8 +56,6 @@ interface StreamChapterEntry {
 interface ReaderPageImageProps {
   page: MangaPage;
   priority?: boolean;
-  mode: ReaderMode;
-  fitHeight?: boolean;
   isLightTheme: boolean;
   isFirstPage?: boolean;
   onFirstPageError?: () => void;
@@ -73,8 +64,6 @@ interface ReaderPageImageProps {
 const ReaderPageImage = React.memo(function ReaderPageImage({
   page,
   priority = false,
-  mode,
-  fitHeight = false,
   isLightTheme,
   isFirstPage = false,
   onFirstPageError,
@@ -109,29 +98,18 @@ const ReaderPageImage = React.memo(function ReaderPageImage({
     }
   };
 
-  const isVertical = mode === 'vertical';
   const placeholderBg = isLightTheme ? 'bg-slate-200/70 text-slate-600' : 'bg-[#11131E] text-slate-400';
 
   return (
     <div
       className={`relative w-full flex items-center justify-center ${
-        isVertical
-          ? status === 'loaded'
-            ? 'bg-transparent'
-            : `min-h-[62dvh] sm:min-h-[75dvh] ${placeholderBg}`
-          : fitHeight
-            ? 'h-full'
-            : ''
+        status === 'loaded'
+          ? 'bg-transparent'
+          : `min-h-[62dvh] sm:min-h-[75dvh] ${placeholderBg}`
       }`}
     >
       {status === 'loading' && (
-        <div
-          className={`flex flex-col items-center justify-center gap-2 pointer-events-none ${
-            isVertical
-              ? 'absolute inset-0'
-              : 'min-h-[52dvh] w-full px-8 py-16'
-          }`}
-        >
+        <div className="flex flex-col items-center justify-center gap-2 pointer-events-none absolute inset-0">
           <Loader2 className="w-6 h-6 text-madder-500 animate-spin" />
           <span className="text-[11px] font-mono opacity-75">Page {page.pageNumber}</span>
         </div>
@@ -165,54 +143,14 @@ const ReaderPageImage = React.memo(function ReaderPageImage({
           fetchPriority={priority ? 'high' : 'auto'}
           onLoad={() => setStatus('loaded')}
           onError={handleError}
-          className={
-            isVertical
-              ? `w-full h-auto block transition-opacity duration-150 ${
-                  status === 'loaded' ? 'opacity-100' : 'opacity-0'
-                }`
-              : fitHeight
-                ? `max-w-full max-h-[calc(100dvh-140px)] sm:max-h-[calc(100dvh-124px)] w-auto h-auto object-contain block mx-auto transition-opacity duration-150 ${
-                    status === 'loaded' ? 'opacity-100' : 'opacity-0'
-                  }`
-                : `w-full h-auto object-contain block mx-auto transition-opacity duration-150 ${
-                    status === 'loaded' ? 'opacity-100' : 'opacity-0'
-                  }`
-          }
+          className={`w-full h-auto block transition-opacity duration-150 ${
+            status === 'loaded' ? 'opacity-100' : 'opacity-0'
+          }`}
         />
       )}
     </div>
   );
 });
-
-const MODE_OPTIONS: Array<{
-  mode: ReaderMode;
-  label: string;
-  shortLabel: string;
-  title: string;
-  Icon: React.ComponentType<{ className?: string }>;
-}> = [
-  {
-    mode: 'vertical',
-    label: 'Scroll',
-    shortLabel: 'Scroll',
-    title: 'Continuous vertical scroll through pages and chapters',
-    Icon: Rows3,
-  },
-  {
-    mode: 'single',
-    label: 'Slide',
-    shortLabel: 'Slide',
-    title: 'Slide by slide — one full page at a time',
-    Icon: Square,
-  },
-  {
-    mode: 'double',
-    label: 'Side-by-Side',
-    shortLabel: 'Side-by-Side',
-    title: 'Two pages side by side',
-    Icon: Columns2,
-  },
-];
 
 export function MangaReaderPage({ mangaSlug, chapterId, onNavigate }: MangaReaderPageProps) {
   const {
@@ -319,9 +257,14 @@ export function MangaReaderPage({ mangaSlug, chapterId, onNavigate }: MangaReade
   const scrollSentinelRef = useRef<HTMLDivElement>(null);
   const pageNodeMapRef = useRef<Map<string, HTMLDivElement>>(new Map());
   const appendingChapterIdsRef = useRef<Set<string>>(new Set());
-  const touchStartRef = useRef<{ x: number; y: number; time: number } | null>(null);
-  const lastSwipeAtRef = useRef<number>(0);
   const offlineGatePromptedRef = useRef<boolean>(false);
+
+  // Enforce vertical scroll mode if a previous session saved another mode
+  useEffect(() => {
+    if (readerSettings.mode !== 'vertical') {
+      updateReaderSettings({ mode: 'vertical' });
+    }
+  }, [readerSettings.mode, updateReaderSettings]);
 
   // Enforce PWA install gate when opening a chapter for offline reading without the installed app
   useEffect(() => {
@@ -667,56 +610,26 @@ export function MangaReaderPage({ mangaSlug, chapterId, onNavigate }: MangaReade
     [failedProviders]
   );
 
-  // Slide / Side-by-Side mode: prefetch 5–6 pages ahead in rolling window
-  useEffect(() => {
-    if (readerSettings.mode === 'vertical' || activePages.length === 0) return;
-    const indices = computeSlidePreloadIndices(currentPage, activePages.length, readerSettings.mode);
-    for (const idx of indices) {
-      const target = activePages[idx];
-      if (target) {
-        warmPageImages([target], 0, 1);
-      }
-    }
-  }, [currentPage, activePages, readerSettings.mode]);
-
-  // Preload the NEXT chapter silently when within 5 pages of the end (works in BOTH Slide & Scroll modes!)
+  // Preload and append the NEXT chapter silently when within 5 pages of the end
   useEffect(() => {
     if (!manga || !activeChapter || totalPages === 0) return;
     if (!shouldPreloadNextChapter(currentPage, totalPages)) return;
 
-    if (readerSettings.mode === 'vertical') {
-      const lastEntry = streamChapters[streamChapters.length - 1];
-      if (
-        lastEntry &&
-        !lastEntry.loading &&
-        lastEntry.pages.length > 0 &&
-        lastEntry.chapter.id === activeChapter.id
-      ) {
-        appendNextChapterToStream(lastEntry.chapter.id);
-      }
-    } else if (nextChapter && nextChapter.sourceType === 'pages') {
-      // Background warm JSON + first 6 pages so clicking/swiping into Next Chapter is instant
-      fetchChapterPagesCached({
-        manga,
-        chapterId: nextChapter.id,
-        chapterNumber: nextChapter.chapterNumber,
-        chapter: nextChapter,
-      })
-        .then((res) => {
-          warmPageImages(res.pages, 0, INITIAL_PREFETCH_BATCH);
-        })
-        .catch(() => {
-          // Non-fatal background warm
-        });
+    const lastEntry = streamChapters[streamChapters.length - 1];
+    if (
+      lastEntry &&
+      !lastEntry.loading &&
+      lastEntry.pages.length > 0 &&
+      lastEntry.chapter.id === activeChapter.id
+    ) {
+      appendNextChapterToStream(lastEntry.chapter.id);
     }
   }, [
     manga,
     activeChapter?.id,
     currentPage,
     totalPages,
-    readerSettings.mode,
     streamChapters,
-    nextChapter,
     appendNextChapterToStream,
   ]);
 
@@ -727,7 +640,6 @@ export function MangaReaderPage({ mangaSlug, chapterId, onNavigate }: MangaReade
   );
 
   useEffect(() => {
-    if (readerSettings.mode !== 'vertical') return;
     if (typeof IntersectionObserver === 'undefined') return;
 
     const observer = new IntersectionObserver(
@@ -760,11 +672,10 @@ export function MangaReaderPage({ mangaSlug, chapterId, onNavigate }: MangaReade
     }
 
     return () => observer.disconnect();
-  }, [readerSettings.mode, streamSignature, expandChapterWindow]);
+  }, [streamSignature, expandChapterWindow]);
 
   // Vertical Scroll Mode: Bottom sentinel observer for fast-scrolling batch expansion & next-chapter auto-append
   useEffect(() => {
-    if (readerSettings.mode !== 'vertical') return;
     const sentinel = scrollSentinelRef.current;
     if (!sentinel || typeof IntersectionObserver === 'undefined') return;
 
@@ -797,16 +708,16 @@ export function MangaReaderPage({ mangaSlug, chapterId, onNavigate }: MangaReade
 
     observer.observe(sentinel);
     return () => observer.disconnect();
-  }, [readerSettings.mode, streamChapters, appendNextChapterToStream]);
+  }, [streamChapters, appendNextChapterToStream]);
 
   // Silently sync browser URL as the user scrolls continuously into a new chapter (no scroll reset!)
   useEffect(() => {
-    if (readerSettings.mode !== 'vertical' || !activeChapter) return;
+    if (!activeChapter) return;
     const expectedPath = `/read/${mangaSlug}/${activeChapter.id}`;
     if (window.location.pathname !== expectedPath) {
       window.history.replaceState(null, '', expectedPath);
     }
-  }, [readerSettings.mode, mangaSlug, activeChapter?.id]);
+  }, [mangaSlug, activeChapter?.id]);
 
   // Restore saved reading page when opening the route chapter
   const lastRestoredChapterRef = useRef<string | null>(null);
@@ -866,45 +777,6 @@ export function MangaReaderPage({ mangaSlug, chapterId, onNavigate }: MangaReade
     [chapterId, mangaSlug, onNavigate]
   );
 
-  // Turn page logic for Slide & Side-by-Side modes
-  const handlePageStep = useCallback(
-    (visualAction: 'left' | 'right' | 'forward' | 'backward') => {
-      if (totalPages === 0) return;
-      const result = getPageStepNavigation({
-        currentPage,
-        totalPages,
-        mode: readerSettings.mode,
-        direction: readerSettings.direction,
-        visualAction,
-      });
-
-      if (result.boundary === 'next_chapter') {
-        if (nextChapter && nextChapter.sourceType === 'pages') {
-          jumpToChapter(nextChapter.id);
-        }
-        return;
-      }
-
-      if (result.boundary === 'prev_chapter') {
-        if (prevChapter && prevChapter.sourceType === 'pages') {
-          jumpToChapter(prevChapter.id);
-        }
-        return;
-      }
-
-      setCurrentPage(result.nextPage);
-    },
-    [
-      currentPage,
-      totalPages,
-      readerSettings.mode,
-      readerSettings.direction,
-      nextChapter,
-      prevChapter,
-      jumpToChapter,
-    ]
-  );
-
   // Sync fullscreen state when user exits with Esc or browser controls
   useEffect(() => {
     const syncFs = () => {
@@ -952,16 +824,8 @@ export function MangaReaderPage({ mangaSlug, chapterId, onNavigate }: MangaReade
   useEffect(() => {
     const handleReaderEvent = (e: CustomEvent<{ command: string }>) => {
       const cmd = e.detail?.command;
-      if (cmd === 'arrow_left') {
-        handlePageStep('left');
-      } else if (cmd === 'arrow_right') {
-        handlePageStep('right');
-      } else if (cmd === 'next_or_scroll') {
-        if (readerSettings.mode === 'vertical') {
-          window.scrollBy({ top: window.innerHeight * 0.85, behavior: 'smooth' });
-        } else {
-          handlePageStep('forward');
-        }
+      if (cmd === 'next_or_scroll') {
+        window.scrollBy({ top: window.innerHeight * 0.85, behavior: 'smooth' });
       } else if (cmd === 'toggle_fullscreen') {
         toggleFullscreen();
       }
@@ -969,70 +833,12 @@ export function MangaReaderPage({ mangaSlug, chapterId, onNavigate }: MangaReade
 
     window.addEventListener(READER_SHORTCUT_EVENT as any, handleReaderEvent);
     return () => window.removeEventListener(READER_SHORTCUT_EVENT as any, handleReaderEvent);
-  }, [handlePageStep, toggleFullscreen, readerSettings.mode]);
+  }, [toggleFullscreen]);
 
-  // Mode switcher handler: smoothly transitions between Scroll, Slide, and Side-by-Side
-  const handleModeChange = useCallback(
-    (nextMode: ReaderMode) => {
-      if (nextMode === readerSettings.mode) return;
-      updateReaderSettings({ mode: nextMode });
-      if (nextMode === 'vertical' && activeChapter) {
-        expandChapterWindow(activeChapter.id, currentPage);
-      } else {
-        window.scrollTo({ top: 0, behavior: 'auto' });
-      }
-    },
-    [readerSettings.mode, updateReaderSettings, activeChapter, currentPage, expandChapterWindow]
-  );
-
-  // Touch swipe handlers for mobile Slide / Side-by-Side modes
-  const handleTouchStart = useCallback((e: React.TouchEvent<HTMLElement>) => {
-    if (e.touches.length !== 1) return;
-    const t = e.touches[0];
-    touchStartRef.current = { x: t.clientX, y: t.clientY, time: Date.now() };
+  // Tap/click handler on main reading stage toggles bars
+  const handleStageClick = useCallback(() => {
+    setControlsVisible((prev) => !prev);
   }, []);
-
-  const handleTouchEnd = useCallback(
-    (e: React.TouchEvent<HTMLElement>) => {
-      if (readerSettings.mode === 'vertical' || !touchStartRef.current) return;
-      if (e.changedTouches.length !== 1) return;
-      const start = touchStartRef.current;
-      touchStartRef.current = null;
-      const t = e.changedTouches[0];
-      const elapsed = Date.now() - start.time;
-      if (elapsed > 650) return;
-
-      const swipe = detectHorizontalSwipe(t.clientX - start.x, t.clientY - start.y);
-      if (swipe) {
-        lastSwipeAtRef.current = Date.now();
-        handlePageStep(swipe);
-      }
-    },
-    [readerSettings.mode, handlePageStep]
-  );
-
-  // Tap/click handler on main reading stage (left/right edge turn in Slide mode, center toggles bars)
-  const handleStageClick = useCallback(
-    (e: React.MouseEvent<HTMLElement>) => {
-      if (Date.now() - lastSwipeAtRef.current < 320) return;
-
-      if (readerSettings.mode !== 'vertical' && totalPages > 0) {
-        const rect = e.currentTarget.getBoundingClientRect();
-        const relX = (e.clientX - rect.left) / Math.max(1, rect.width);
-        if (relX < 0.24) {
-          handlePageStep('left');
-          return;
-        }
-        if (relX > 0.76) {
-          handlePageStep('right');
-          return;
-        }
-      }
-
-      setControlsVisible((prev) => !prev);
-    },
-    [readerSettings.mode, totalPages, handlePageStep]
-  );
 
   const zoomValue = Math.min(2, Math.max(0.5, Number(readerSettings.zoom) || 1));
   const adjustZoom = useCallback(
@@ -1068,8 +874,6 @@ export function MangaReaderPage({ mangaSlug, chapterId, onNavigate }: MangaReade
     );
   }
 
-  // Visible pages in Slide / Side-by-Side mode
-  const visiblePages = getVisibleSpreadPages(activePages, currentPage, readerSettings.mode);
   const isLightTheme = readerSettings.theme === 'light';
   const themeClass = isLightTheme ? 'bg-[#F8FAFC] text-slate-900' : 'bg-[#07070B] text-slate-100';
 
@@ -1139,34 +943,6 @@ export function MangaReaderPage({ mangaSlug, chapterId, onNavigate }: MangaReade
               </p>
             </div>
           </div>
-
-          {/* Center (Desktop): Always-Visible Quick Reading Mode Switcher */}
-          <nav
-            aria-label="Reading mode"
-            className="hidden lg:flex items-center gap-5 h-full"
-          >
-            {MODE_OPTIONS.map(({ mode, label, title, Icon }) => {
-              const active = readerSettings.mode === mode;
-              return (
-                <button
-                  key={mode}
-                  type="button"
-                  title={title}
-                  onClick={() => handleModeChange(mode)}
-                  className={`inline-flex items-center gap-1.5 h-full px-1 bg-transparent border-0 border-b-2 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
-                    active
-                      ? 'border-madder-500 text-madder-400 font-semibold'
-                      : isLightTheme
-                        ? 'border-transparent text-slate-500 hover:text-slate-900'
-                        : 'border-transparent text-slate-400 hover:text-white'
-                  }`}
-                >
-                  <Icon className="w-3.5 h-3.5" />
-                  <span>{label}</span>
-                </button>
-              );
-            })}
-          </nav>
 
           {/* Right Controls */}
           <div className="flex items-center gap-2 sm:gap-3 shrink-0">
@@ -1322,141 +1098,10 @@ export function MangaReaderPage({ mangaSlug, chapterId, onNavigate }: MangaReade
           </div>
         </div>
 
-        {/* Mobile & Tablet Quick Reading Mode Bar (1-Tap Scroll / Slide / Side-by-Side) */}
-        <div
-          className={`flex lg:hidden items-center justify-between px-3 h-9 border-t ${
-            isLightTheme ? 'border-slate-200/80 bg-white/80' : 'border-white/10 bg-[#08090F]/85'
-          }`}
-        >
-          <div className="flex items-center gap-4 h-full">
-            {MODE_OPTIONS.map(({ mode, shortLabel, Icon }) => {
-              const active = readerSettings.mode === mode;
-              return (
-                <button
-                  key={mode}
-                  type="button"
-                  onClick={() => handleModeChange(mode)}
-                  className={`inline-flex items-center gap-1.5 h-full px-0.5 bg-transparent border-0 border-b-2 text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
-                    active
-                      ? 'border-madder-500 text-madder-400 font-semibold'
-                      : isLightTheme
-                        ? 'border-transparent text-slate-500'
-                        : 'border-transparent text-slate-400'
-                  }`}
-                >
-                  <Icon className="w-3.5 h-3.5" />
-                  <span>{shortLabel}</span>
-                </button>
-              );
-            })}
-          </div>
-
-          {readerSettings.mode !== 'vertical' && (
-            <button
-              type="button"
-              onClick={() =>
-                updateReaderSettings({
-                  direction: readerSettings.direction === 'rtl' ? 'ltr' : 'rtl',
-                })
-              }
-              className="p-0 bg-transparent border-0 text-[11px] font-mono text-slate-400 hover:text-madder-400 cursor-pointer"
-              title="Toggle Reading Direction"
-            >
-              {readerSettings.direction === 'rtl' ? 'RTL' : 'LTR'}
-            </button>
-          )}
-        </div>
-
         {/* Settings Dropdown Drawer */}
         {showSettingsMenu && (
           <div className="border-t border-white/10 p-4 bg-[#07070B]/95 text-slate-200">
-            <div className="max-w-6xl mx-auto grid grid-cols-2 sm:grid-cols-5 gap-4 text-xs">
-              {/* Reading Mode */}
-              <div>
-                <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-1.5">
-                  Reading Mode
-                </label>
-                <div className="flex flex-wrap gap-3">
-                  {MODE_OPTIONS.map(({ mode, label }) => (
-                    <button
-                      key={mode}
-                      type="button"
-                      onClick={() => handleModeChange(mode)}
-                      className={`p-0 bg-transparent border-0 font-medium cursor-pointer ${
-                        readerSettings.mode === mode
-                          ? 'text-madder-400 underline underline-offset-4 font-semibold'
-                          : 'text-slate-400 hover:text-white'
-                      }`}
-                    >
-                      {label}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              {/* Reading Direction */}
-              <div>
-                <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-1.5">
-                  Reading Direction
-                </label>
-                <div className="flex gap-3">
-                  <button
-                    type="button"
-                    onClick={() => updateReaderSettings({ direction: 'rtl' })}
-                    className={`p-0 bg-transparent border-0 font-medium cursor-pointer ${
-                      readerSettings.direction === 'rtl'
-                        ? 'text-madder-400 underline underline-offset-4 font-semibold'
-                        : 'text-slate-400 hover:text-white'
-                    }`}
-                    title="Japanese Standard Right-to-Left"
-                  >
-                    RTL (JP)
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => updateReaderSettings({ direction: 'ltr' })}
-                    className={`p-0 bg-transparent border-0 font-medium cursor-pointer ${
-                      readerSettings.direction === 'ltr'
-                        ? 'text-madder-400 underline underline-offset-4 font-semibold'
-                        : 'text-slate-400 hover:text-white'
-                    }`}
-                  >
-                    LTR
-                  </button>
-                </div>
-              </div>
-
-              {/* Fit Mode */}
-              <div>
-                <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-1.5">
-                  Page Fit
-                </label>
-                <div className="flex gap-3">
-                  <button
-                    type="button"
-                    onClick={() => updateReaderSettings({ fitMode: 'height' })}
-                    className={`p-0 bg-transparent border-0 font-medium cursor-pointer ${
-                      readerSettings.fitMode === 'height'
-                        ? 'text-madder-400 underline underline-offset-4 font-semibold'
-                        : 'text-slate-400 hover:text-white'
-                    }`}
-                  >
-                    Full Page
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => updateReaderSettings({ fitMode: 'width' })}
-                    className={`p-0 bg-transparent border-0 font-medium cursor-pointer ${
-                      readerSettings.fitMode === 'width'
-                        ? 'text-madder-400 underline underline-offset-4 font-semibold'
-                        : 'text-slate-400 hover:text-white'
-                    }`}
-                  >
-                    Fit Width
-                  </button>
-                </div>
-              </div>
-
+            <div className="max-w-4xl mx-auto grid grid-cols-2 sm:grid-cols-2 gap-4 text-xs">
               {/* Theme */}
               <div>
                 <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-1.5">
@@ -1489,7 +1134,7 @@ export function MangaReaderPage({ mangaSlug, chapterId, onNavigate }: MangaReade
               </div>
 
               {/* Zoom */}
-              <div className="col-span-2 sm:col-span-1">
+              <div>
                 <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-1.5">
                   Page Zoom
                 </label>
@@ -1533,13 +1178,7 @@ export function MangaReaderPage({ mangaSlug, chapterId, onNavigate }: MangaReade
       {/* Main Reading Stage */}
       <main
         onClick={handleStageClick}
-        onTouchStart={handleTouchStart}
-        onTouchEnd={handleTouchEnd}
-        className={`flex-1 flex flex-col items-center cursor-pointer ${
-          readerSettings.mode === 'vertical'
-            ? 'justify-start px-0 sm:px-6 pt-[90px] lg:pt-16 pb-24'
-            : 'justify-center px-1 sm:px-6 pt-[90px] lg:pt-16 pb-16 min-h-dvh overflow-auto'
-        }`}
+        className="flex-1 flex flex-col items-center cursor-pointer justify-start px-0 sm:px-6 pt-14 sm:pt-16 pb-24"
       >
         {loadingPages && streamChapters.length <= 1 ? (
           <div className="flex flex-col items-center justify-center py-28 space-y-3">
@@ -1566,7 +1205,7 @@ export function MangaReaderPage({ mangaSlug, chapterId, onNavigate }: MangaReade
               <span>Retry</span>
             </button>
           </div>
-        ) : readerSettings.mode === 'vertical' ? (
+        ) : (
           /* Continuous Vertical Scroll Mode — Progressive 6-page rolling loader + seamless next chapter */
           <div
             className="flex flex-col items-center w-full transition-all duration-150"
@@ -1652,7 +1291,6 @@ export function MangaReaderPage({ mangaSlug, chapterId, onNavigate }: MangaReade
                             <ReaderPageImage
                               page={p}
                               priority={chapterIdx === 0 && pageIdx < 3}
-                              mode="vertical"
                               isLightTheme={isLightTheme}
                               isFirstPage={chapterIdx === 0 && pageIdx === 0}
                               onFirstPageError={() => triggerSilentPageFailover(entry.providerUsed)}
@@ -1708,72 +1346,8 @@ export function MangaReaderPage({ mangaSlug, chapterId, onNavigate }: MangaReade
               ) : null}
             </div>
           </div>
-        ) : (
-          /* Slide-by-Slide (Single) & Side-by-Side (Double) Full-Page View */
-          <div
-            className={`flex items-center justify-center w-full max-w-6xl transition-transform origin-top duration-150 ${
-              readerSettings.mode === 'double' ? 'gap-1 sm:gap-2.5' : 'gap-0'
-            } ${readerSettings.direction === 'rtl' ? 'flex-row-reverse' : 'flex-row'}`}
-            style={
-              zoomValue !== 1
-                ? { transform: `scale(${zoomValue})`, transformOrigin: 'center top' }
-                : undefined
-            }
-          >
-            {visiblePages.map((p, idx) => (
-              <div
-                key={p.id}
-                className={`relative overflow-hidden shadow-2xl ${
-                  readerSettings.mode === 'double' && visiblePages.length > 1
-                    ? 'w-1/2 flex items-center justify-center'
-                    : 'w-full flex items-center justify-center'
-                }`}
-              >
-                <ReaderPageImage
-                  page={p}
-                  priority
-                  mode={readerSettings.mode}
-                  fitHeight={readerSettings.fitMode === 'height' && zoomValue === 1}
-                  isLightTheme={isLightTheme}
-                  isFirstPage={idx === 0 && currentPage === 1}
-                  onFirstPageError={() =>
-                    triggerSilentPageFailover(activeEntry?.providerUsed || null)
-                  }
-                />
-              </div>
-            ))}
-          </div>
         )}
       </main>
-
-      {/* Desktop Left and Right Click Navigation Arrows (Slide & Side-by-Side) */}
-      {readerSettings.mode !== 'vertical' && totalPages > 0 && (
-        <>
-          <button
-            type="button"
-            onClick={(e) => {
-              e.stopPropagation();
-              handlePageStep('left');
-            }}
-            aria-label="Left page turn"
-            className="hidden sm:flex fixed top-1/2 -translate-y-1/2 left-2 z-30 p-2 bg-transparent border-0 items-center justify-center text-white/70 hover:text-white transition-opacity opacity-25 hover:opacity-100 drop-shadow cursor-pointer"
-          >
-            <ChevronLeft className="w-7 h-7" />
-          </button>
-
-          <button
-            type="button"
-            onClick={(e) => {
-              e.stopPropagation();
-              handlePageStep('right');
-            }}
-            aria-label="Right page turn"
-            className="hidden sm:flex fixed top-1/2 -translate-y-1/2 right-2 z-30 p-2 bg-transparent border-0 items-center justify-center text-white/70 hover:text-white transition-opacity opacity-25 hover:opacity-100 drop-shadow cursor-pointer"
-          >
-            <ChevronRight className="w-7 h-7" />
-          </button>
-        </>
-      )}
 
       {/* Bottom Overlay Bar */}
       <footer
@@ -1798,37 +1372,20 @@ export function MangaReaderPage({ mangaSlug, chapterId, onNavigate }: MangaReade
             <span className="sm:hidden">Prev</span>
           </button>
 
-          {/* Page Indicator & Slider */}
-          {readerSettings.mode !== 'vertical' && totalPages > 0 ? (
-            <div className="flex items-center gap-2.5 sm:gap-3 flex-1 max-w-sm">
-              <input
-                type="range"
-                aria-label="Page scrubber"
-                min="1"
-                max={totalPages}
-                value={Math.min(currentPage, totalPages)}
-                onChange={(e) => setCurrentPage(Number(e.target.value))}
-                className="w-full accent-madder-600"
-              />
-              <span className="text-xs font-mono font-semibold tabular-nums shrink-0">
-                {Math.min(currentPage, totalPages)} / {totalPages}
-              </span>
-            </div>
-          ) : (
-            <div className="flex items-center gap-2 text-xs font-mono text-slate-400 truncate">
-              <span className="font-semibold text-madder-400">
-                Ch. {activeChapter.chapterNumber}
-              </span>
-              {totalPages > 0 && (
-                <>
-                  <span>·</span>
-                  <span className="tabular-nums">
-                    Page {Math.min(currentPage, totalPages)} / {totalPages}
-                  </span>
-                </>
-              )}
-            </div>
-          )}
+          {/* Active Chapter & Page Progress */}
+          <div className="flex items-center gap-2 text-xs font-mono text-slate-400 truncate">
+            <span className="font-semibold text-madder-400">
+              Ch. {activeChapter.chapterNumber}
+            </span>
+            {totalPages > 0 && (
+              <>
+                <span>·</span>
+                <span className="tabular-nums">
+                  Page {Math.min(currentPage, totalPages)} / {totalPages}
+                </span>
+              </>
+            )}
+          </div>
 
           {/* Next Chapter */}
           <button

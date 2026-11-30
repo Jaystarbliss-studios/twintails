@@ -92,10 +92,10 @@ export function resolveGlobalShortcut(input: {
     if (lower === 'k') {
       return { action: { type: 'player', command: 'toggle_play' } };
     }
-    if (lower === 'j') {
+    if (key === 'ArrowLeft' || lower === 'j') {
       return { action: { type: 'player', command: 'seek_back' } };
     }
-    if (lower === 'l') {
+    if (key === 'ArrowRight' || lower === 'l') {
       return { action: { type: 'player', command: 'seek_forward' } };
     }
     if (lower === 'm') {

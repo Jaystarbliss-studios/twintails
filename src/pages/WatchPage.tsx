@@ -4,19 +4,24 @@ import {
   ArrowLeft,
   ArrowUpNarrowWide,
   Check,
+  ChevronRight,
   Download,
+  FastForward,
   Home,
   Loader2,
   Maximize,
   Minimize,
   Pause,
   Play,
+  Rewind,
+  RotateCcw,
   Search,
   Settings,
   Shield,
   SkipBack,
   SkipForward,
   Subtitles,
+  Sun,
   Users,
   Volume2,
   VolumeX,
@@ -73,6 +78,37 @@ import {
   sanitizeDisplayName,
   shouldCorrectDrift,
 } from '../utils/watchPartyLogic';
+import {
+  accumulateSeekDelta,
+  brightnessToPercent,
+  computeAdjustedBrightness,
+  computeAdjustedVolume,
+  computeVisualSwipeDeltas,
+  DEFAULT_BRIGHTNESS,
+  formatSeekBadgeLabel,
+  HOLD_PLAYBACK_RATE,
+  HOLD_SPEED_DELAY_MS,
+  isVerticalSwipeGesture,
+  mapSurfaceCoordinates,
+  resolveDesktopClickZone,
+  resolveMobileSwipeZone,
+  SEEK_ACCUMULATE_WINDOW_MS,
+  SEEK_STEP_SECONDS,
+  type DesktopClickZone,
+  type MobileSwipeZone,
+} from '../utils/playerGestureLogic';
+import {
+  EMPTY_SKIP_TIMES,
+  formatTimestampMmSs,
+  isWithinSkipSegment,
+  parseTimestampInput,
+  resolveSkipOutroAction,
+  shouldShowEndOfSeriesOverlay,
+  shouldShowNextEpisodePreview,
+  type EpisodeSkipTimes,
+} from '../utils/skipTimesLogic';
+
+const clientSkipTimesCache = new Map<string, EpisodeSkipTimes>();
 
 interface WatchPageProps {
   slug: string;
@@ -91,6 +127,7 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
     isLoadingLiveSeasons,
     getEpisodeById,
     videoSourcesMap,
+    watchHistory,
     getEpisodeProgress,
     recordPlaybackProgress,
     saveVideoSourceOverride,
@@ -243,6 +280,7 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
 
   const videoRef = useRef<HTMLVideoElement>(null);
   const playerContainerRef = useRef<HTMLDivElement>(null);
+  const playerStageRef = useRef<HTMLDivElement>(null);
   const hideControlsTimer = useRef<number | null>(null);
   const orientationLockedRef = useRef<boolean>(false);
   const isPlayingRef = useRef<boolean>(false);
@@ -250,6 +288,31 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
   const lastPointerTypeRef = useRef<string>('mouse');
   const lastSavedSecRef = useRef<number>(-1);
   const restoredPositionRef = useRef<string | null>(null);
+  const userHasSeekedRef = useRef<boolean>(false);
+  const autoPlayNextEpisodeRef = useRef<boolean>(false);
+
+  // Gesture & feedback refs
+  const holdTimerRef = useRef<number | null>(null);
+  const isHoldSpeedActiveRef = useRef<boolean>(false);
+  const preHoldRateRef = useRef<number>(1);
+  const gestureConsumedRef = useRef<boolean>(false);
+  const activePointerIdRef = useRef<number | null>(null);
+  const pointerStartRef = useRef<{
+    x: number;
+    y: number;
+    pointerType: string;
+    button: number;
+    swipeZone: MobileSwipeZone;
+    startVolume: number;
+    startBrightness: number;
+  } | null>(null);
+  const activeSwipeZoneRef = useRef<MobileSwipeZone | null>(null);
+  const seekFeedbackTimerRef = useRef<number | null>(null);
+  const seekAccumulateRef = useRef<number>(0);
+  const playPauseBadgeTimerRef = useRef<number | null>(null);
+  const swipeHudTimerRef = useRef<number | null>(null);
+  const lastTouchTapRef = useRef<{ time: number; zone: DesktopClickZone } | null>(null);
+  const singleTapTimerRef = useRef<number | null>(null);
 
   // Watch Party refs & identity
   const wsRef = useRef<WebSocket | null>(null);
@@ -326,7 +389,23 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
   const downloadAbortRef = useRef<AbortController | null>(null);
   const [volume, setVolume] = useState(0.85);
   const [isMuted, setIsMuted] = useState(false);
+  const [brightness, setBrightness] = useState(DEFAULT_BRIGHTNESS);
   const [playbackRate, setPlaybackRate] = useState(1);
+  const [isHoldSpeedActive, setIsHoldSpeedActive] = useState(false);
+  const [playPauseBadge, setPlayPauseBadge] = useState<{
+    kind: 'play' | 'pause';
+    nonce: number;
+  } | null>(null);
+  const [seekFeedback, setSeekFeedback] = useState<{
+    direction: 'left' | 'right';
+    totalSeconds: number;
+    nonce: number;
+  } | null>(null);
+  const [swipeHud, setSwipeHud] = useState<{
+    kind: MobileSwipeZone;
+    percent: number;
+  } | null>(null);
+
   const [quality, setQuality] = useState<VideoQuality>(profile?.preferredQuality || '1080p');
   const [streamQuality, setStreamQuality] = useState<string>('auto');
   const [streamQualityOptions, setStreamQualityOptions] = useState<QualityLevelOption[]>([]);
@@ -349,7 +428,21 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
   const [cssLandscapeRotated, setCssLandscapeRotated] = useState(false);
   const [controlsVisible, setControlsVisible] = useState(true);
   const [nextCountdown, setNextCountdown] = useState<number | null>(null);
+  const [nextCardDismissed, setNextCardDismissed] = useState(false);
+  const [autoplayCanceled, setAutoplayCanceled] = useState(false);
+  const [endCardDismissed, setEndCardDismissed] = useState(false);
+  const [episodeEnded, setEpisodeEnded] = useState(false);
   const [videoLoadFailed, setVideoLoadFailed] = useState(false);
+
+  // Automated Intro/Outro Detection & Admin Override State
+  const [skipTimes, setSkipTimes] = useState<EpisodeSkipTimes>(EMPTY_SKIP_TIMES);
+  const [adminSkipForm, setAdminSkipForm] = useState({
+    introStart: '',
+    introEnd: '',
+    outroStart: '',
+    outroEnd: '',
+  });
+  const [savingSkipOverride, setSavingSkipOverride] = useState(false);
 
   // Admin Source Manager Modal State
   const [adminModalOpen, setAdminModalOpen] = useState(false);
@@ -492,24 +585,167 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
     return normalizeEmbedUrl(raw);
   }, [effectiveSource, resolvedAudioTrack]);
 
+  // Resolve saved Continue Watching entry (matching exact episodeId, with animeId + episodeNumber fallback)
+  const savedProgress = useMemo(() => {
+    if (!anime || !episode) return undefined;
+    const direct = getEpisodeProgress(anime.id, episode.id);
+    if (direct) return direct;
+    return watchHistory.find(
+      (entry) =>
+        entry.animeId === anime.id &&
+        entry.episodeNumber === episode.episodeNumber &&
+        !entry.completed
+    );
+  }, [anime, episode, getEpisodeProgress, watchHistory]);
+
+  const resumeTargetSeconds = useMemo(() => {
+    if (!savedProgress || savedProgress.completed) return 0;
+    return Number.isFinite(savedProgress.positionSeconds) && savedProgress.positionSeconds > 1
+      ? savedProgress.positionSeconds
+      : 0;
+  }, [savedProgress]);
+
+  const resumeTargetRef = useRef<number>(0);
+  resumeTargetRef.current = resumeTargetSeconds;
+
   // Reset state when episode changes
   useEffect(() => {
     setIsPlaying(false);
     setNextCountdown(null);
+    setNextCardDismissed(false);
+    setAutoplayCanceled(false);
+    setEndCardDismissed(false);
+    setEpisodeEnded(false);
     setVideoLoadFailed(false);
+    setSeekFeedback(null);
+    setPlayPauseBadge(null);
+    setIsHoldSpeedActive(false);
+    isHoldSpeedActiveRef.current = false;
     lastSavedSecRef.current = -1;
     restoredPositionRef.current = null;
+    userHasSeekedRef.current = false;
     if (episode) {
-      const saved = anime ? getEpisodeProgress(anime.id, episode.id) : undefined;
-      setCurrentTime(saved && !saved.completed ? saved.positionSeconds : 0);
+      setCurrentTime(resumeTargetRef.current);
       setDuration(episode.durationSeconds);
     }
   }, [anime?.id, episode?.id]);
 
-  // Persist watch progress helper (skipped when offline to avoid stressing Firestore)
+  // Apply late-hydrated Continue Watching timestamp for direct MP4 <video> playback as well
+  useEffect(() => {
+    const v = videoRef.current;
+    if (!v || !episode || resumeTargetSeconds <= 1) return;
+    if (restoredPositionRef.current === episode.id || userHasSeekedRef.current) return;
+    if (partyStateRef.current && partyStateRef.current.episodeId === episode.id) return;
+
+    const tryApply = () => {
+      if (restoredPositionRef.current === episode.id || userHasSeekedRef.current) return;
+      if (Number.isFinite(v.duration) && v.duration > 0) {
+        if (v.currentTime < 3 && resumeTargetSeconds < v.duration - 1) {
+          try {
+            v.currentTime = resumeTargetSeconds;
+            setCurrentTime(resumeTargetSeconds);
+          } catch {
+            return;
+          }
+        }
+        restoredPositionRef.current = episode.id;
+      }
+    };
+
+    if (v.readyState >= 1) {
+      tryApply();
+    }
+    v.addEventListener('loadedmetadata', tryApply);
+    v.addEventListener('canplay', tryApply);
+    return () => {
+      v.removeEventListener('loadedmetadata', tryApply);
+      v.removeEventListener('canplay', tryApply);
+    };
+  }, [resumeTargetSeconds, episode?.id]);
+
+  // Automated Intro/Outro detection per episode (with client-side cache)
+  useEffect(() => {
+    if (!anime || !episode || !isOnline) {
+      setSkipTimes(EMPTY_SKIP_TIMES);
+      return;
+    }
+    const cacheKey = `${anime.slug}__${episode.id}`;
+    const cached = clientSkipTimesCache.get(cacheKey);
+    if (cached) {
+      setSkipTimes(cached);
+      return;
+    }
+
+    let cancelled = false;
+    const controller = new AbortController();
+    setSkipTimes(EMPTY_SKIP_TIMES);
+
+    const params = new URLSearchParams({
+      animeSlug: anime.slug,
+      title: activeSeasonObj?.streamTitle || anime.title,
+      season: String(activeSeasonObj?.anilistId ? 1 : episode.seasonNumber),
+      episode: String(episode.episodeNumber),
+      episodeId: episode.id,
+      duration: String(Math.round(duration || episode.durationSeconds || 1440)),
+      mediaType: anime.type,
+    });
+    const resolvedAnilistId = activeSeasonObj?.anilistId || anime.anilistId;
+    if (resolvedAnilistId) {
+      params.set('anilistId', String(resolvedAnilistId));
+    }
+
+    fetch(`/api/skip-times?${params.toString()}`, { signal: controller.signal })
+      .then((res) => (res.ok ? (res.json() as Promise<EpisodeSkipTimes>) : EMPTY_SKIP_TIMES))
+      .then((data) => {
+        if (cancelled) return;
+        clientSkipTimesCache.set(cacheKey, data);
+        setSkipTimes(data);
+      })
+      .catch(() => {
+        if (!cancelled) setSkipTimes(EMPTY_SKIP_TIMES);
+      });
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [
+    anime?.slug,
+    anime?.title,
+    anime?.anilistId,
+    anime?.type,
+    activeSeasonObj?.streamTitle,
+    activeSeasonObj?.anilistId,
+    episode?.id,
+    episode?.seasonNumber,
+    episode?.episodeNumber,
+    episode?.durationSeconds,
+    isOnline,
+  ]);
+
+  // Keep admin skip timestamp form synchronized with current episode skip times
+  useEffect(() => {
+    setAdminSkipForm({
+      introStart: formatTimestampMmSs(skipTimes.intro?.start),
+      introEnd: formatTimestampMmSs(skipTimes.intro?.end),
+      outroStart: formatTimestampMmSs(skipTimes.outro?.start),
+      outroEnd: formatTimestampMmSs(skipTimes.outro?.end),
+    });
+  }, [skipTimes]);
+
+  // Persist watch progress helper (skipped when offline or before saved Continue Watching resume settles)
   const persistProgress = useCallback(
-    (pos: number, dur: number) => {
+    (pos: number, dur: number, force = false) => {
       if (!anime || !episode || dur <= 0 || !isOnline) return;
+      if (
+        !force &&
+        resumeTargetRef.current > 5 &&
+        restoredPositionRef.current !== episode.id &&
+        !userHasSeekedRef.current &&
+        pos < 5
+      ) {
+        return;
+      }
       const completed = isEpisodeCompleted(pos, dur);
       void recordPlaybackProgress({
         animeId: anime.id,
@@ -642,11 +878,102 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
     }
   }, []);
 
+  const triggerPlayPauseBadge = useCallback((kind: 'play' | 'pause') => {
+    if (playPauseBadgeTimerRef.current !== null) {
+      window.clearTimeout(playPauseBadgeTimerRef.current);
+    }
+    setPlayPauseBadge({ kind, nonce: Date.now() });
+    playPauseBadgeTimerRef.current = window.setTimeout(() => {
+      setPlayPauseBadge(null);
+      playPauseBadgeTimerRef.current = null;
+    }, 680);
+  }, []);
+
+  const togglePlayWithFeedback = useCallback(() => {
+    const v = videoRef.current;
+    if (!v) return;
+    const willPlay = v.paused;
+    togglePlay();
+    triggerPlayPauseBadge(willPlay ? 'play' : 'pause');
+  }, [togglePlay, triggerPlayPauseBadge]);
+
+  const stopHoldSpeed = useCallback(() => {
+    if (holdTimerRef.current !== null) {
+      window.clearTimeout(holdTimerRef.current);
+      holdTimerRef.current = null;
+    }
+    if (isHoldSpeedActiveRef.current) {
+      isHoldSpeedActiveRef.current = false;
+      setIsHoldSpeedActive(false);
+      const v = videoRef.current;
+      if (v) {
+        v.playbackRate = preHoldRateRef.current || playbackRate || 1;
+      }
+    }
+  }, [playbackRate]);
+
+  // Restore speed cleanly if window loses focus or component unmounts while holding 2x
+  useEffect(() => {
+    const handleBlur = () => {
+      stopHoldSpeed();
+      activeSwipeZoneRef.current = null;
+      pointerStartRef.current = null;
+      activePointerIdRef.current = null;
+    };
+    window.addEventListener('blur', handleBlur);
+    return () => {
+      window.removeEventListener('blur', handleBlur);
+      stopHoldSpeed();
+      if (seekFeedbackTimerRef.current !== null) window.clearTimeout(seekFeedbackTimerRef.current);
+      if (playPauseBadgeTimerRef.current !== null)
+        window.clearTimeout(playPauseBadgeTimerRef.current);
+      if (swipeHudTimerRef.current !== null) window.clearTimeout(swipeHudTimerRef.current);
+      if (singleTapTimerRef.current !== null) window.clearTimeout(singleTapTimerRef.current);
+    };
+  }, [stopHoldSpeed]);
+
+  const performIncrementalSeek = useCallback(
+    (deltaSeconds: number) => {
+      const v = videoRef.current;
+      if (!v) return;
+      const effectiveDur = Number.isFinite(v.duration) && v.duration > 0 ? v.duration : duration;
+      const target = Math.max(
+        0,
+        Math.min(effectiveDur > 0 ? effectiveDur : v.currentTime + deltaSeconds, v.currentTime + deltaSeconds)
+      );
+      userHasSeekedRef.current = true;
+      try {
+        v.currentTime = target;
+      } catch {
+        return;
+      }
+      setCurrentTime(target);
+      setEpisodeEnded(false);
+
+      const nextTotal = accumulateSeekDelta(seekAccumulateRef.current, deltaSeconds);
+      seekAccumulateRef.current = nextTotal;
+      setSeekFeedback({
+        direction: nextTotal < 0 ? 'left' : 'right',
+        totalSeconds: nextTotal,
+        nonce: Date.now(),
+      });
+      if (seekFeedbackTimerRef.current !== null) {
+        window.clearTimeout(seekFeedbackTimerRef.current);
+      }
+      seekFeedbackTimerRef.current = window.setTimeout(() => {
+        seekAccumulateRef.current = 0;
+        setSeekFeedback(null);
+        seekFeedbackTimerRef.current = null;
+      }, SEEK_ACCUMULATE_WINDOW_MS);
+    },
+    [duration]
+  );
+
   const handlePlayerSurfaceTap = useCallback(
     (isTouch: boolean) => {
       if (isTouch || isFullscreen) {
         if (!isPlayingRef.current) {
-          togglePlay();
+          togglePlayWithFeedback();
           return;
         }
         if (!controlsVisible) {
@@ -657,10 +984,10 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
         }
         return;
       }
-      togglePlay();
+      togglePlayWithFeedback();
       revealControls();
     },
-    [isFullscreen, controlsVisible, togglePlay, revealControls, clearHideControlsTimer]
+    [isFullscreen, controlsVisible, togglePlayWithFeedback, revealControls, clearHideControlsTimer]
   );
 
   const toggleMute = useCallback(() => {
@@ -702,6 +1029,7 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
         isCssRotated: cssLandscapeRotated,
       });
       const clamped = Math.max(0, Math.min(duration, ratio * duration));
+      userHasSeekedRef.current = true;
       setScrubTime(clamped);
       setCurrentTime(clamped);
       if (videoRef.current && Number.isFinite(clamped)) {
@@ -715,16 +1043,291 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
     [duration, cssLandscapeRotated]
   );
 
+  const showSwipeHudTemporarily = useCallback((kind: MobileSwipeZone, percent: number) => {
+    if (swipeHudTimerRef.current !== null) {
+      window.clearTimeout(swipeHudTimerRef.current);
+      swipeHudTimerRef.current = null;
+    }
+    setSwipeHud({ kind, percent });
+  }, []);
+
+  const scheduleHideSwipeHud = useCallback(() => {
+    if (swipeHudTimerRef.current !== null) {
+      window.clearTimeout(swipeHudTimerRef.current);
+    }
+    swipeHudTimerRef.current = window.setTimeout(() => {
+      setSwipeHud(null);
+      swipeHudTimerRef.current = null;
+    }, 850);
+  }, []);
+
+  const isInteractiveOverlayTarget = (target: EventTarget | null): boolean => {
+    if (!(target instanceof HTMLElement)) return false;
+    return Boolean(
+      target.closest('button, input, select, textarea, a, [data-player-interactive="true"]')
+    );
+  };
+
+  const handleStagePointerDown = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      if (effectiveSource?.sourceType === 'embed' && activeEmbedUrl) return;
+      if (isInteractiveOverlayTarget(e.target)) return;
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      if (activePointerIdRef.current !== null) return;
+
+      lastPointerTypeRef.current = e.pointerType || 'mouse';
+      activePointerIdRef.current = e.pointerId;
+      gestureConsumedRef.current = false;
+      activeSwipeZoneRef.current = null;
+
+      const stageEl = playerStageRef.current;
+      const rect = stageEl?.getBoundingClientRect();
+      const coords = rect
+        ? mapSurfaceCoordinates({
+            clientX: e.clientX,
+            clientY: e.clientY,
+            rect,
+            isCssRotated: cssLandscapeRotated,
+          })
+        : { normalizedX: 0.5, normalizedY: 0.5 };
+
+      pointerStartRef.current = {
+        x: e.clientX,
+        y: e.clientY,
+        pointerType: e.pointerType || 'mouse',
+        button: e.button,
+        swipeZone: resolveMobileSwipeZone(coords.normalizedX),
+        startVolume: isMuted ? 0 : volume,
+        startBrightness: brightness,
+      };
+
+      if (holdTimerRef.current !== null) {
+        window.clearTimeout(holdTimerRef.current);
+      }
+      holdTimerRef.current = window.setTimeout(() => {
+        holdTimerRef.current = null;
+        if (!pointerStartRef.current || activeSwipeZoneRef.current) return;
+        const v = videoRef.current;
+        if (!v) return;
+        preHoldRateRef.current = playbackRate;
+        v.playbackRate = HOLD_PLAYBACK_RATE;
+        isHoldSpeedActiveRef.current = true;
+        gestureConsumedRef.current = true;
+        setIsHoldSpeedActive(true);
+      }, HOLD_SPEED_DELAY_MS);
+    },
+    [
+      effectiveSource?.sourceType,
+      activeEmbedUrl,
+      cssLandscapeRotated,
+      isMuted,
+      volume,
+      brightness,
+      playbackRate,
+    ]
+  );
+
+  const handleStagePointerMove = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      if (activePointerIdRef.current !== e.pointerId || !pointerStartRef.current) return;
+      const start = pointerStartRef.current;
+      const { deltaRightPx, deltaUpPx } = computeVisualSwipeDeltas({
+        startX: start.x,
+        startY: start.y,
+        currentX: e.clientX,
+        currentY: e.clientY,
+        isCssRotated: cssLandscapeRotated,
+      });
+
+      const movedDist = Math.hypot(deltaRightPx, deltaUpPx);
+      if (movedDist > 10 && holdTimerRef.current !== null) {
+        window.clearTimeout(holdTimerRef.current);
+        holdTimerRef.current = null;
+      }
+
+      // Mobile vertical swipe: left = volume, right = brightness
+      const isTouchPointer = start.pointerType === 'touch' || start.pointerType === 'pen';
+      if (isTouchPointer && !isHoldSpeedActiveRef.current) {
+        if (!activeSwipeZoneRef.current && isVerticalSwipeGesture(deltaRightPx, deltaUpPx)) {
+          activeSwipeZoneRef.current = start.swipeZone;
+          gestureConsumedRef.current = true;
+          try {
+            e.currentTarget.setPointerCapture?.(e.pointerId);
+          } catch {
+            // ignore capture failures
+          }
+        }
+
+        if (activeSwipeZoneRef.current) {
+          const rect = playerStageRef.current?.getBoundingClientRect();
+          const visualHeight = rect
+            ? cssLandscapeRotated
+              ? rect.width
+              : rect.height
+            : 320;
+          const fullRangePx = Math.max(120, visualHeight * 0.58);
+
+          if (activeSwipeZoneRef.current === 'volume') {
+            const nextVol = computeAdjustedVolume(start.startVolume, deltaUpPx, fullRangePx);
+            setVolume(nextVol);
+            setIsMuted(nextVol === 0);
+            if (videoRef.current) {
+              videoRef.current.volume = nextVol;
+              videoRef.current.muted = nextVol === 0;
+            }
+            showSwipeHudTemporarily('volume', Math.round(nextVol * 100));
+          } else {
+            const nextBright = computeAdjustedBrightness(
+              start.startBrightness,
+              deltaUpPx,
+              fullRangePx
+            );
+            setBrightness(nextBright);
+            showSwipeHudTemporarily('brightness', brightnessToPercent(nextBright));
+          }
+        }
+      }
+    },
+    [cssLandscapeRotated, showSwipeHudTemporarily]
+  );
+
+  const handleStagePointerUp = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      if (activePointerIdRef.current !== e.pointerId) return;
+      const start = pointerStartRef.current;
+      const wasHold = isHoldSpeedActiveRef.current;
+      const wasSwipe = Boolean(activeSwipeZoneRef.current);
+      const wasConsumed = gestureConsumedRef.current;
+
+      stopHoldSpeed();
+      if (wasSwipe) {
+        scheduleHideSwipeHud();
+      }
+
+      activePointerIdRef.current = null;
+      pointerStartRef.current = null;
+      activeSwipeZoneRef.current = null;
+      gestureConsumedRef.current = false;
+
+      try {
+        e.currentTarget.releasePointerCapture?.(e.pointerId);
+      } catch {
+        // ignore
+      }
+
+      if (!start || wasHold || wasSwipe || wasConsumed) {
+        return;
+      }
+
+      const movedDist = Math.hypot(e.clientX - start.x, e.clientY - start.y);
+      if (movedDist > 12) return;
+
+      const rect = playerStageRef.current?.getBoundingClientRect();
+      const coords = rect
+        ? mapSurfaceCoordinates({
+            clientX: e.clientX,
+            clientY: e.clientY,
+            rect,
+            isCssRotated: cssLandscapeRotated,
+          })
+        : { normalizedX: 0.5, normalizedY: 0.5 };
+      const zone = resolveDesktopClickZone(coords.normalizedX);
+
+      const isTouch =
+        start.pointerType === 'touch' ||
+        start.pointerType === 'pen' ||
+        isTouchMobileViewport();
+
+      if (isTouch) {
+        const now = Date.now();
+        // If user is already in a multi-tap seek streak on the same side, or double-taps within 340ms on left/right
+        const prevTap = lastTouchTapRef.current;
+        const isDoubleTapOnEdge =
+          (zone === 'left' || zone === 'right') &&
+          ((prevTap && prevTap.zone === zone && now - prevTap.time <= 340) ||
+            (seekAccumulateRef.current !== 0 &&
+              ((zone === 'left' && seekAccumulateRef.current < 0) ||
+                (zone === 'right' && seekAccumulateRef.current > 0))));
+
+        if (isDoubleTapOnEdge) {
+          if (singleTapTimerRef.current !== null) {
+            window.clearTimeout(singleTapTimerRef.current);
+            singleTapTimerRef.current = null;
+          }
+          lastTouchTapRef.current = { time: now, zone };
+          performIncrementalSeek(zone === 'left' ? -SEEK_STEP_SECONDS : SEEK_STEP_SECONDS);
+          revealControls();
+          return;
+        }
+
+        lastTouchTapRef.current = { time: now, zone };
+        if (zone === 'left' || zone === 'right') {
+          if (singleTapTimerRef.current !== null) {
+            window.clearTimeout(singleTapTimerRef.current);
+          }
+          singleTapTimerRef.current = window.setTimeout(() => {
+            singleTapTimerRef.current = null;
+            handlePlayerSurfaceTap(true);
+          }, 260);
+          return;
+        }
+
+        handlePlayerSurfaceTap(true);
+        return;
+      }
+
+      // Desktop / Laptop mouse click zones: Left (-10s) | Center (Play/Pause) | Right (+10s)
+      if (zone === 'left') {
+        performIncrementalSeek(-SEEK_STEP_SECONDS);
+        revealControls();
+      } else if (zone === 'right') {
+        performIncrementalSeek(SEEK_STEP_SECONDS);
+        revealControls();
+      } else {
+        togglePlayWithFeedback();
+        revealControls();
+      }
+    },
+    [
+      stopHoldSpeed,
+      scheduleHideSwipeHud,
+      handlePlayerSurfaceTap,
+      cssLandscapeRotated,
+      performIncrementalSeek,
+      revealControls,
+      togglePlayWithFeedback,
+    ]
+  );
+
+  const handleStagePointerCancelOrLeave = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      if (activePointerIdRef.current === null) {
+        stopHoldSpeed();
+        return;
+      }
+      if (e.type === 'pointerleave' && activeSwipeZoneRef.current) {
+        return;
+      }
+      const wasSwipe = Boolean(activeSwipeZoneRef.current);
+      stopHoldSpeed();
+      if (wasSwipe) scheduleHideSwipeHud();
+      activePointerIdRef.current = null;
+      pointerStartRef.current = null;
+      activeSwipeZoneRef.current = null;
+      gestureConsumedRef.current = false;
+    },
+    [stopHoldSpeed, scheduleHideSwipeHud]
+  );
+
   useEffect(() => {
     const handlePlayerShortcut = (e: CustomEvent<{ command: string }>) => {
-      const v = videoRef.current;
       const cmd = e.detail?.command;
       if (cmd === 'toggle_play') {
-        togglePlay();
+        togglePlayWithFeedback();
       } else if (cmd === 'seek_back') {
-        if (v) v.currentTime = Math.max(0, v.currentTime - 10);
+        performIncrementalSeek(-SEEK_STEP_SECONDS);
       } else if (cmd === 'seek_forward') {
-        if (v) v.currentTime = Math.min(v.duration || duration, v.currentTime + 10);
+        performIncrementalSeek(SEEK_STEP_SECONDS);
       } else if (cmd === 'toggle_mute') {
         toggleMute();
       } else if (cmd === 'toggle_fullscreen') {
@@ -734,7 +1337,7 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
 
     window.addEventListener(PLAYER_SHORTCUT_EVENT as any, handlePlayerShortcut);
     return () => window.removeEventListener(PLAYER_SHORTCUT_EVENT as any, handlePlayerShortcut);
-  }, [togglePlay, toggleMute, toggleFullscreen, duration]);
+  }, [togglePlayWithFeedback, performIncrementalSeek, toggleMute, toggleFullscreen]);
 
   const handleQualityChange = (newQuality: string) => {
     if (effectiveSource?.sourceType === 'unavailable' || videoLoadFailed) {
@@ -1424,28 +2027,140 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
     }
   };
 
-  // Sync Auto-Next Countdown when episode ends
+  const goToEpisode = useCallback(
+    (targetEp: Episode, shouldAutoPlay = true) => {
+      if (!anime) return;
+      autoPlayNextEpisodeRef.current = shouldAutoPlay;
+      setNextCountdown(null);
+      if (partyStateRef.current && canControlPartyPlayback) {
+        emitPartyPlayback('episode', {
+          animeSlug: anime.slug,
+          episodeId: targetEp.id,
+          episodeTitle: targetEp.title,
+          positionSeconds: 0,
+          isPlaying: shouldAutoPlay,
+        });
+      }
+      navigateWithParty(anime.slug, targetEp.id);
+    },
+    [anime, canControlPartyPlayback, emitPartyPlayback, navigateWithParty]
+  );
+
+  const showNextEpisodeCard = useMemo(() => {
+    if (!adjacent.next || nextCardDismissed) return false;
+    if (episodeEnded) return true;
+    return shouldShowNextEpisodePreview({
+      currentTime,
+      duration,
+      outro: skipTimes.outro,
+      dismissed: nextCardDismissed,
+      hasNextEpisode: Boolean(adjacent.next),
+      fallbackThresholdSeconds: 90,
+    });
+  }, [adjacent.next, nextCardDismissed, episodeEnded, currentTime, duration, skipTimes.outro]);
+
+  const showEndOfSeriesCard = useMemo(() => {
+    if (adjacent.next || endCardDismissed) return false;
+    if (episodeEnded) return true;
+    return shouldShowEndOfSeriesOverlay({
+      currentTime,
+      duration,
+      outro: skipTimes.outro,
+      dismissed: endCardDismissed,
+      hasNextEpisode: false,
+    });
+  }, [adjacent.next, endCardDismissed, episodeEnded, currentTime, duration, skipTimes.outro]);
+
+  const showSkipIntro = useMemo(
+    () => isWithinSkipSegment(currentTime, skipTimes.intro) && !episodeEnded,
+    [currentTime, skipTimes.intro, episodeEnded]
+  );
+
+  const showSkipOutro = useMemo(
+    () => isWithinSkipSegment(currentTime, skipTimes.outro) && !episodeEnded,
+    [currentTime, skipTimes.outro, episodeEnded]
+  );
+
+  const handleSkipIntro = useCallback(() => {
+    const seg = skipTimes.intro;
+    const v = videoRef.current;
+    if (!seg || !v) return;
+    const target = Number.isFinite(v.duration) && v.duration > 0 ? Math.min(v.duration - 0.5, seg.end) : seg.end;
+    userHasSeekedRef.current = true;
+    try {
+      v.currentTime = target;
+    } catch {
+      return;
+    }
+    setCurrentTime(target);
+    emitPartyPlayback('seek', { positionSeconds: target, isPlaying: !v.paused });
+  }, [skipTimes.intro, emitPartyPlayback]);
+
+  const handleSkipOutro = useCallback(() => {
+    const seg = skipTimes.outro;
+    const v = videoRef.current;
+    if (!seg) return;
+    const decision = resolveSkipOutroAction({
+      duration: v?.duration && Number.isFinite(v.duration) ? v.duration : duration,
+      outro: seg,
+      hasNextEpisode: Boolean(adjacent.next),
+    });
+    if (decision.action === 'seek' && v) {
+      userHasSeekedRef.current = true;
+      try {
+        v.currentTime = decision.targetSeconds;
+      } catch {
+        // ignore
+      }
+      setCurrentTime(decision.targetSeconds);
+      emitPartyPlayback('seek', { positionSeconds: decision.targetSeconds, isPlaying: !v.paused });
+    } else if (decision.action === 'next_episode' && adjacent.next) {
+      goToEpisode(adjacent.next, true);
+    } else {
+      setEpisodeEnded(true);
+      setEndCardDismissed(false);
+    }
+  }, [skipTimes.outro, duration, adjacent.next, emitPartyPlayback, goToEpisode]);
+
+  // Trigger autoplay countdown cleanly when Next Episode Preview appears (during outro or on ended)
+  useEffect(() => {
+    if (!showNextEpisodeCard || !autoNext || autoplayCanceled || !adjacent.next || !canControlPartyPlayback) {
+      if (nextCountdown !== null) {
+        setNextCountdown(null);
+      }
+      return;
+    }
+    if (nextCountdown === null) {
+      setNextCountdown(episodeEnded ? 5 : 10);
+    }
+  }, [
+    showNextEpisodeCard,
+    autoNext,
+    autoplayCanceled,
+    adjacent.next,
+    canControlPartyPlayback,
+    episodeEnded,
+    nextCountdown,
+  ]);
+
+  // Tick Auto-Next Countdown smoothly and transition preserving playback preferences
   useEffect(() => {
     if (nextCountdown === null) return;
-    if (nextCountdown <= 0) {
-      if (adjacent.next && anime) {
-        if (partyStateRef.current && canControlPartyPlayback) {
-          emitPartyPlayback('episode', {
-            animeSlug: anime.slug,
-            episodeId: adjacent.next.id,
-            episodeTitle: adjacent.next.title,
-            positionSeconds: 0,
-            isPlaying: false,
-          });
-        }
-        navigateWithParty(anime.slug, adjacent.next.id);
-      }
+    if (!autoNext || autoplayCanceled || nextCardDismissed) {
       setNextCountdown(null);
+      return;
+    }
+    if (nextCountdown <= 0) {
+      if (adjacent.next) {
+        goToEpisode(adjacent.next, true);
+      } else {
+        setNextCountdown(null);
+      }
       return;
     }
     const t = window.setTimeout(() => setNextCountdown((c) => (c !== null ? c - 1 : null)), 1000);
     return () => window.clearTimeout(t);
-  }, [nextCountdown, adjacent.next, anime, canControlPartyPlayback, emitPartyPlayback, navigateWithParty]);
+  }, [nextCountdown, autoNext, autoplayCanceled, nextCardDismissed, adjacent.next, goToEpisode]);
 
   // Sync sidebar season selection when switching playing episodes
   useEffect(() => {
@@ -1563,7 +2278,6 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
     );
   }
 
-  const savedProgress = getEpisodeProgress(anime.id, episode.id);
   const displayedTime = isScrubbing ? scrubTime : currentTime;
   const progressPct = duration > 0 ? Math.min(100, (displayedTime / duration) * 100) : 0;
 
@@ -1746,6 +2460,15 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
               } ${isFullscreen && isPlaying && !controlsVisible ? 'cursor-none' : ''}`}
             >
               <div
+                ref={playerStageRef}
+                onPointerDown={handleStagePointerDown}
+                onPointerMove={handleStagePointerMove}
+                onPointerUp={handleStagePointerUp}
+                onPointerCancel={handleStagePointerCancelOrLeave}
+                onPointerLeave={handleStagePointerCancelOrLeave}
+                onContextMenu={(e) => {
+                  if (isFullscreen) e.preventDefault();
+                }}
                 style={
                   cssLandscapeRotated
                     ? {
@@ -1759,11 +2482,11 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
                       }
                     : undefined
                 }
-                className={
+                className={`${
                   cssLandscapeRotated
                     ? 'bg-black overflow-hidden'
                     : 'relative w-full h-full bg-black'
-                }
+                } touch-none`}
               >
               {effectiveSource.sourceType === 'embed' && activeEmbedUrl ? (
                 /* Authorized Streaming Embed */
@@ -1792,13 +2515,12 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
                       controlsMode="external"
                       fillContainer={isFullscreen}
                       externalVideoRef={videoRef}
-                      initialPositionSeconds={
-                        savedProgress && !savedProgress.completed ? savedProgress.positionSeconds : 0
-                      }
+                      initialPositionSeconds={resumeTargetSeconds}
+                      videoBrightness={brightness}
+                      disableInternalClick
                       isAdmin={isAdmin}
                       onManageSource={() => setAdminModalOpen(true)}
-                      onTogglePlay={togglePlay}
-                      onSurfaceTap={handlePlayerSurfaceTap}
+                      onTogglePlay={togglePlayWithFeedback}
                       onQualityLevelsChange={setStreamQualityOptions}
                       onSubtitleCueChange={setStreamSubtitleText}
                       onLoadedMetadata={(e) => {
@@ -1809,10 +2531,19 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
                           setDuration(episode.durationSeconds);
                         }
                         v.volume = volume;
+                        v.muted = isMuted;
                         v.playbackRate = playbackRate;
                         if (partyStateRef.current && partyStateRef.current.episodeId === episode.id) {
                           applyRemotePlayback(partyStateRef.current, true);
                           restoredPositionRef.current = episode.id;
+                          return;
+                        }
+                        if (resumeTargetRef.current <= 1) {
+                          restoredPositionRef.current = episode.id;
+                        }
+                        if (autoPlayNextEpisodeRef.current) {
+                          autoPlayNextEpisodeRef.current = false;
+                          void v.play().catch(() => {});
                         }
                       }}
                       onDurationChange={(e) => {
@@ -1826,6 +2557,13 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
                         if (!isScrubbing) {
                           setCurrentTime(v.currentTime);
                         }
+                        if (
+                          resumeTargetRef.current > 1 &&
+                          restoredPositionRef.current !== episode.id &&
+                          v.currentTime >= resumeTargetRef.current - 2
+                        ) {
+                          restoredPositionRef.current = episode.id;
+                        }
                         if (Number.isFinite(v.duration) && v.duration > 0 && Math.abs(v.duration - duration) > 1) {
                           setDuration(v.duration);
                         }
@@ -1837,7 +2575,125 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
                       }}
                       onPlay={(e) => {
                         setIsPlaying(true);
-                        setNextCountdown(null);
+                        setEpisodeEnded(false);
+                        revealControls();
+                        emitPartyPlayback('play', {
+                          positionSeconds: e.currentTarget.currentTime,
+                          isPlaying: true,
+                        });
+                      }}
+                      onPause={(e) => {
+                        setIsPlaying(false);
+                        setControlsVisible(true);
+                        persistProgress(
+                          e.currentTarget.currentTime,
+                          e.currentTarget.duration || episode.durationSeconds
+                        );
+                        emitPartyPlayback('pause', {
+                          positionSeconds: e.currentTarget.currentTime,
+                          isPlaying: false,
+                        });
+                      }}
+                      onSeeked={(e) => {
+                        setCurrentTime(e.currentTarget.currentTime);
+                        if (
+                          resumeTargetRef.current > 1 &&
+                          e.currentTarget.currentTime >= resumeTargetRef.current - 2
+                        ) {
+                          restoredPositionRef.current = episode.id;
+                        }
+                        persistProgress(
+                          e.currentTarget.currentTime,
+                          e.currentTarget.duration || episode.durationSeconds,
+                          userHasSeekedRef.current
+                        );
+                        emitPartyPlayback('seek', {
+                          positionSeconds: e.currentTarget.currentTime,
+                          isPlaying: !e.currentTarget.paused,
+                        });
+                      }}
+                      onEnded={(e) => {
+                        setIsPlaying(false);
+                        setEpisodeEnded(true);
+                        setControlsVisible(true);
+                        const dur = e.currentTarget.duration || episode.durationSeconds;
+                        persistProgress(dur, dur, true);
+                      }}
+                    />
+                  ) : (
+                    <video
+                      ref={videoRef}
+                      src={activeVideoUrl}
+                      poster={episode.thumbnail || anime.coverImage}
+                      playsInline
+                      preload="metadata"
+                      style={brightness !== 1 ? { filter: `brightness(${brightness})` } : undefined}
+                      onLoadedMetadata={(e) => {
+                        const v = e.currentTarget;
+                        setDuration(v.duration || episode.durationSeconds);
+                        v.volume = volume;
+                        v.muted = isMuted;
+                        v.playbackRate = playbackRate;
+
+                        if (partyStateRef.current && partyStateRef.current.episodeId === episode.id) {
+                          applyRemotePlayback(partyStateRef.current, true);
+                          restoredPositionRef.current = episode.id;
+                          return;
+                        }
+
+                        // Resume from saved position once per episode load
+                        if (
+                          restoredPositionRef.current !== episode.id &&
+                          resumeTargetRef.current > 1 &&
+                          Number.isFinite(v.duration) &&
+                          resumeTargetRef.current < v.duration - 1
+                        ) {
+                          try {
+                            v.currentTime = resumeTargetRef.current;
+                            setCurrentTime(resumeTargetRef.current);
+                            restoredPositionRef.current = episode.id;
+                          } catch {
+                            // retry on canplay
+                          }
+                        } else if (resumeTargetRef.current <= 1) {
+                          restoredPositionRef.current = episode.id;
+                        }
+
+                        if (autoPlayNextEpisodeRef.current) {
+                          autoPlayNextEpisodeRef.current = false;
+                          void v.play().catch(() => {});
+                        }
+                      }}
+                      onDurationChange={(e) => {
+                        if (Number.isFinite(e.currentTarget.duration) && e.currentTarget.duration > 0) {
+                          setDuration(e.currentTarget.duration);
+                        }
+                      }}
+                      onTimeUpdate={(e) => {
+                        const v = e.currentTarget;
+                        if (!isScrubbing) {
+                          setCurrentTime(v.currentTime);
+                        }
+                        if (
+                          resumeTargetRef.current > 1 &&
+                          restoredPositionRef.current !== episode.id &&
+                          v.currentTime >= resumeTargetRef.current - 2
+                        ) {
+                          restoredPositionRef.current = episode.id;
+                        }
+                        const floored = Math.floor(v.currentTime);
+                        if (
+                          floored > 0 &&
+                          floored % 4 === 0 &&
+                          floored !== lastSavedSecRef.current
+                        ) {
+                          lastSavedSecRef.current = floored;
+                          persistProgress(v.currentTime, v.duration || episode.durationSeconds);
+                        }
+                      }}
+                      onPlay={(e) => {
+                        setIsPlaying(true);
+                        setEpisodeEnded(false);
                         revealControls();
                         emitPartyPlayback('play', {
                           positionSeconds: e.currentTarget.currentTime,
@@ -1860,7 +2716,8 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
                         setCurrentTime(e.currentTarget.currentTime);
                         persistProgress(
                           e.currentTarget.currentTime,
-                          e.currentTarget.duration || episode.durationSeconds
+                          e.currentTarget.duration || episode.durationSeconds,
+                          userHasSeekedRef.current
                         );
                         emitPartyPlayback('seek', {
                           positionSeconds: e.currentTarget.currentTime,
@@ -1869,164 +2726,293 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
                       }}
                       onEnded={(e) => {
                         setIsPlaying(false);
+                        setEpisodeEnded(true);
                         setControlsVisible(true);
                         const dur = e.currentTarget.duration || episode.durationSeconds;
-                        persistProgress(dur, dur);
-                        if (autoNext && adjacent.next && canControlPartyPlayback) {
-                          setNextCountdown(5);
-                        }
-                      }}
-                    />
-                  ) : (
-                    <video
-                      ref={videoRef}
-                      src={activeVideoUrl}
-                      poster={episode.thumbnail || anime.coverImage}
-                      playsInline
-                      preload="metadata"
-                      onClick={() => {
-                        const isTouch =
-                          lastPointerTypeRef.current === 'touch' ||
-                          lastPointerTypeRef.current === 'pen' ||
-                          isTouchMobileViewport();
-                        handlePlayerSurfaceTap(isTouch);
-                      }}
-                      onLoadedMetadata={(e) => {
-                        const v = e.currentTarget;
-                        setDuration(v.duration || episode.durationSeconds);
-                        v.volume = volume;
-                        v.playbackRate = playbackRate;
-
-                        if (partyStateRef.current && partyStateRef.current.episodeId === episode.id) {
-                          applyRemotePlayback(partyStateRef.current, true);
-                          restoredPositionRef.current = episode.id;
-                          return;
-                        }
-
-                        // Resume from saved position once per episode load
-                        if (
-                          restoredPositionRef.current !== episode.id &&
-                          savedProgress &&
-                          !savedProgress.completed &&
-                          savedProgress.positionSeconds > 1 &&
-                          savedProgress.positionSeconds < (v.duration || episode.durationSeconds) - 1
-                        ) {
-                          v.currentTime = savedProgress.positionSeconds;
-                          setCurrentTime(savedProgress.positionSeconds);
-                        }
-                        restoredPositionRef.current = episode.id;
-                      }}
-                      onDurationChange={(e) => {
-                        if (Number.isFinite(e.currentTarget.duration) && e.currentTarget.duration > 0) {
-                          setDuration(e.currentTarget.duration);
-                        }
-                      }}
-                      onTimeUpdate={(e) => {
-                        const v = e.currentTarget;
-                        if (!isScrubbing) {
-                          setCurrentTime(v.currentTime);
-                        }
-                        const floored = Math.floor(v.currentTime);
-                        if (
-                          floored > 0 &&
-                          floored % 4 === 0 &&
-                          floored !== lastSavedSecRef.current
-                        ) {
-                          lastSavedSecRef.current = floored;
-                          persistProgress(v.currentTime, v.duration || episode.durationSeconds);
-                        }
-                      }}
-                      onPlay={(e) => {
-                        setIsPlaying(true);
-                        setNextCountdown(null);
-                        revealControls();
-                        emitPartyPlayback('play', {
-                          positionSeconds: e.currentTarget.currentTime,
-                          isPlaying: true,
-                        });
-                      }}
-                      onPause={(e) => {
-                        setIsPlaying(false);
-                        setControlsVisible(true);
-                        persistProgress(
-                          e.currentTarget.currentTime,
-                          e.currentTarget.duration || episode.durationSeconds
-                        );
-                        emitPartyPlayback('pause', {
-                          positionSeconds: e.currentTarget.currentTime,
-                          isPlaying: false,
-                        });
-                      }}
-                      onSeeked={(e) => {
-                        persistProgress(
-                          e.currentTarget.currentTime,
-                          e.currentTarget.duration || episode.durationSeconds
-                        );
-                        emitPartyPlayback('seek', {
-                          positionSeconds: e.currentTarget.currentTime,
-                          isPlaying: !e.currentTarget.paused,
-                        });
-                      }}
-                      onEnded={(e) => {
-                        setIsPlaying(false);
-                        setControlsVisible(true);
-                        const dur = e.currentTarget.duration || episode.durationSeconds;
-                        persistProgress(dur, dur);
-                        if (autoNext && adjacent.next && canControlPartyPlayback) {
-                          setNextCountdown(5);
-                        }
+                        persistProgress(dur, dur, true);
                       }}
                       onError={() => setVideoLoadFailed(true)}
                       className="w-full h-full object-contain bg-black cursor-pointer"
                     />
                   )}
 
+                  {/* 2x Press-and-Hold Speed Indicator */}
+                  {isHoldSpeedActive && (
+                    <div className="pointer-events-none absolute top-4 left-1/2 -translate-x-1/2 z-30 inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-black/80 border border-white/15 text-xs font-mono font-semibold text-white shadow-lg backdrop-blur-sm">
+                      <FastForward className="w-3.5 h-3.5 text-madder-400" />
+                      <span>2x Speed</span>
+                    </div>
+                  )}
+
+                  {/* Center Play / Pause Visual Feedback Indicator */}
+                  {playPauseBadge && (
+                    <div
+                      key={playPauseBadge.nonce}
+                      className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center animate-fade-in"
+                    >
+                      <div className="w-16 h-16 sm:w-20 sm:h-20 rounded-full bg-black/70 border border-white/15 text-white flex items-center justify-center backdrop-blur-sm shadow-2xl">
+                        {playPauseBadge.kind === 'play' ? (
+                          <Play className="w-7 h-7 sm:w-8 sm:h-8 fill-current ml-1" />
+                        ) : (
+                          <Pause className="w-7 h-7 sm:w-8 sm:h-8 fill-current" />
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Left / Right Incremental Seek Indicator (+10s / +20s / -10s / -20s) */}
+                  {seekFeedback && (
+                    <div
+                      key={seekFeedback.nonce}
+                      className={`pointer-events-none absolute top-1/2 -translate-y-1/2 z-20 flex flex-col items-center gap-1.5 px-4 py-3 rounded-2xl bg-black/75 border border-white/15 text-white backdrop-blur-sm shadow-2xl animate-fade-in ${
+                        seekFeedback.direction === 'left'
+                          ? 'left-6 sm:left-12'
+                          : 'right-6 sm:right-12'
+                      }`}
+                    >
+                      {seekFeedback.direction === 'left' ? (
+                        <Rewind className="w-6 h-6 text-madder-400" />
+                      ) : (
+                        <FastForward className="w-6 h-6 text-madder-400" />
+                      )}
+                      <span className="text-xs sm:text-sm font-mono font-semibold tabular-nums whitespace-nowrap">
+                        {formatSeekBadgeLabel(seekFeedback.totalSeconds)}
+                      </span>
+                    </div>
+                  )}
+
+                  {/* Mobile Fullscreen Volume / Brightness Swipe HUD */}
+                  {swipeHud && (
+                    <div className="pointer-events-none absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 z-30 flex items-center gap-3 px-4 py-3 rounded-xl bg-black/80 border border-white/15 text-white backdrop-blur-md shadow-2xl min-w-[175px]">
+                      {swipeHud.kind === 'brightness' ? (
+                        <Sun className="w-5 h-5 text-amber-300 shrink-0" />
+                      ) : swipeHud.percent === 0 ? (
+                        <VolumeX className="w-5 h-5 text-madder-400 shrink-0" />
+                      ) : (
+                        <Volume2 className="w-5 h-5 text-madder-400 shrink-0" />
+                      )}
+                      <div className="flex-1 space-y-1">
+                        <div className="flex items-center justify-between text-[11px] font-mono">
+                          <span className="text-slate-300">
+                            {swipeHud.kind === 'brightness' ? 'Brightness' : 'Volume'}
+                          </span>
+                          <span className="font-semibold text-white tabular-nums">
+                            {swipeHud.percent}%
+                          </span>
+                        </div>
+                        <div className="w-full h-1.5 rounded-full bg-white/20 overflow-hidden">
+                          <div
+                            className={`h-full rounded-full ${
+                              swipeHud.kind === 'brightness' ? 'bg-amber-300' : 'bg-madder-500'
+                            }`}
+                            style={{
+                              width: `${
+                                swipeHud.kind === 'brightness'
+                                  ? Math.min(100, Math.max(0, ((swipeHud.percent - 20) / 130) * 100))
+                                  : Math.min(100, Math.max(0, swipeHud.percent))
+                              }%`,
+                            }}
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
                   {/* Rendered Subtitles Overlay */}
                   {activeSubtitleText && (
-                    <div className="pointer-events-none absolute inset-x-4 sm:inset-x-6 bottom-24 sm:bottom-20 flex justify-center">
+                    <div className="pointer-events-none absolute inset-x-4 sm:inset-x-6 bottom-24 sm:bottom-20 flex justify-center z-10">
                       <p className="text-white text-xs sm:text-base font-semibold text-center max-w-2xl drop-shadow-[0_2px_6px_rgba(0,0,0,0.95)]">
                         {activeSubtitleText}
                       </p>
                     </div>
                   )}
 
-                  {/* Auto-Next Countdown Overlay */}
-                  {nextCountdown !== null && adjacent.next && (
-                    <div className="absolute inset-0 bg-black/80 backdrop-blur-sm flex items-center justify-center z-30 p-6">
-                      <div className="max-w-sm w-full p-4 text-center space-y-4">
-                        <p className="text-xs font-mono text-madder-300">
-                          UP NEXT IN {nextCountdown}s
-                        </p>
-                        <h3 className="font-display text-lg font-semibold text-white">
-                          Ep. {adjacent.next.episodeNumber} · {adjacent.next.title}
-                        </h3>
-                        <div className="flex items-center justify-center gap-5">
-                          <button
-                            type="button"
-                            onClick={() => setNextCountdown(null)}
-                            className="p-0 bg-transparent border-0 text-xs font-medium text-slate-300 hover:text-white cursor-pointer"
-                          >
-                            Cancel
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              if (partyState && canControlPartyPlayback) {
-                                emitPartyPlayback('episode', {
-                                  animeSlug: anime.slug,
-                                  episodeId: adjacent.next!.id,
-                                  episodeTitle: adjacent.next!.title,
-                                  positionSeconds: 0,
-                                  isPlaying: false,
-                                });
-                              }
-                              navigateWithParty(anime.slug, adjacent.next!.id);
+                  {/* Floating Skip Intro / Skip Outro Buttons */}
+                  {(showSkipIntro || showSkipOutro) && (
+                    <div
+                      data-player-interactive="true"
+                      onPointerDown={(e) => e.stopPropagation()}
+                      onClick={(e) => e.stopPropagation()}
+                      className={`absolute right-3 sm:right-5 z-30 flex items-center gap-2 transition-all duration-300 ${
+                        showNextEpisodeCard || showEndOfSeriesCard
+                          ? 'bottom-52 sm:bottom-56'
+                          : controlsVisible || !isPlaying
+                            ? 'bottom-20 sm:bottom-24'
+                            : 'bottom-6 sm:bottom-8'
+                      }`}
+                    >
+                      {showSkipIntro && (
+                        <button
+                          type="button"
+                          onClick={handleSkipIntro}
+                          className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#0D0E17]/90 hover:bg-madder-600 border border-white/25 hover:border-madder-400 text-xs sm:text-sm font-semibold text-white shadow-xl backdrop-blur-md transition-all cursor-pointer"
+                        >
+                          <span>Skip Intro</span>
+                          <SkipForward className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                      {showSkipOutro && (
+                        <button
+                          type="button"
+                          onClick={handleSkipOutro}
+                          className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#0D0E17]/90 hover:bg-madder-600 border border-white/25 hover:border-madder-400 text-xs sm:text-sm font-semibold text-white shadow-xl backdrop-blur-md transition-all cursor-pointer"
+                        >
+                          <span>Skip Outro</span>
+                          <SkipForward className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  )}
+
+                  {/* YouTube-Style Next Episode Preview Card */}
+                  {showNextEpisodeCard && adjacent.next && (
+                    <div
+                      data-player-interactive="true"
+                      onPointerDown={(e) => e.stopPropagation()}
+                      onClick={(e) => e.stopPropagation()}
+                      className={`absolute right-3 sm:right-5 z-30 w-[min(320px,calc(100%-1.5rem))] rounded-xl bg-[#0B0C14]/95 border border-white/15 shadow-2xl backdrop-blur-md overflow-hidden transition-all duration-300 animate-fade-in ${
+                        controlsVisible || !isPlaying
+                          ? 'bottom-20 sm:bottom-24'
+                          : 'bottom-4 sm:bottom-6'
+                      }`}
+                    >
+                      {nextCountdown !== null && autoNext && !autoplayCanceled && (
+                        <div className="h-1 w-full bg-white/10">
+                          <div
+                            className="h-full bg-madder-500 transition-all duration-1000 linear"
+                            style={{
+                              width: `${Math.max(
+                                0,
+                                Math.min(100, (nextCountdown / (episodeEnded ? 5 : 10)) * 100)
+                              )}%`,
                             }}
-                            className="p-0 bg-transparent border-0 text-xs font-semibold text-madder-400 hover:text-madder-300 cursor-pointer"
+                          />
+                        </div>
+                      )}
+                      <div className="p-3 space-y-2.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[11px] font-mono font-semibold uppercase tracking-wider text-madder-300">
+                            {nextCountdown !== null && autoNext && !autoplayCanceled
+                              ? `Up Next in ${nextCountdown}s`
+                              : 'Up Next'}
+                          </span>
+                          <button
+                            type="button"
+                            aria-label="Dismiss next episode preview"
+                            onClick={() => {
+                              setNextCardDismissed(true);
+                              setNextCountdown(null);
+                            }}
+                            className="p-0.5 rounded bg-transparent border-0 text-slate-400 hover:text-white cursor-pointer"
                           >
-                            Play Now
+                            <X className="w-3.5 h-3.5" />
                           </button>
                         </div>
+
+                        <div className="flex items-center gap-3">
+                          <img
+                            src={adjacent.next.thumbnail || anime.coverImage || anime.posterImage}
+                            alt={adjacent.next.title}
+                            referrerPolicy="no-referrer"
+                            className="w-24 h-14 rounded-lg object-cover shrink-0 bg-[#171825]"
+                          />
+                          <div className="min-w-0 flex-1">
+                            <p className="text-[11px] text-slate-400 truncate">{anime.title}</p>
+                            <p className="text-xs font-mono text-madder-300">
+                              Season {adjacent.next.seasonNumber} · Episode{' '}
+                              {adjacent.next.episodeNumber}
+                            </p>
+                            <p className="text-xs font-semibold text-white truncate">
+                              {adjacent.next.title}
+                            </p>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center justify-between gap-2 pt-0.5">
+                          {nextCountdown !== null && autoNext && !autoplayCanceled ? (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setAutoplayCanceled(true);
+                                setNextCountdown(null);
+                              }}
+                              className="px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 border-0 text-[11px] font-medium text-slate-200 cursor-pointer"
+                            >
+                              Cancel Autoplay
+                            </button>
+                          ) : (
+                            <span className="text-[11px] text-slate-400">
+                              {autoNext ? 'Autoplay paused' : 'Autoplay is off'}
+                            </span>
+                          )}
+                          <button
+                            type="button"
+                            disabled={!canControlPartyPlayback}
+                            onClick={() => goToEpisode(adjacent.next!, true)}
+                            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-madder-600 hover:bg-madder-500 disabled:opacity-45 border-0 text-xs font-semibold text-white transition-colors cursor-pointer"
+                          >
+                            <span>Go to Episode {adjacent.next.episodeNumber}</span>
+                            <ChevronRight className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* End-of-Series / Season Complete Overlay (Final Episode Only) */}
+                  {showEndOfSeriesCard && !adjacent.next && (
+                    <div
+                      data-player-interactive="true"
+                      onPointerDown={(e) => e.stopPropagation()}
+                      onClick={(e) => e.stopPropagation()}
+                      className={`absolute right-3 sm:right-5 z-30 w-[min(300px,calc(100%-1.5rem))] rounded-xl bg-[#0B0C14]/95 border border-white/15 shadow-2xl backdrop-blur-md p-3.5 space-y-3 transition-all duration-300 animate-fade-in ${
+                        controlsVisible || !isPlaying
+                          ? 'bottom-20 sm:bottom-24'
+                          : 'bottom-4 sm:bottom-6'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-mono font-semibold uppercase tracking-wider text-emerald-300">
+                          {anime.type === 'Movie' ? 'Movie Complete' : 'Season Finale Complete'}
+                        </span>
+                        <button
+                          type="button"
+                          aria-label="Dismiss completion card"
+                          onClick={() => setEndCardDismissed(true)}
+                          className="p-0.5 rounded bg-transparent border-0 text-slate-400 hover:text-white cursor-pointer"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                      <p className="text-xs text-slate-300 leading-relaxed">
+                        You&rsquo;ve reached the final available episode of{' '}
+                        <span className="text-white font-semibold">{anime.title}</span>.
+                      </p>
+                      <div className="flex items-center justify-between gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const v = videoRef.current;
+                            if (v) {
+                              v.currentTime = 0;
+                              void v.play().catch(() => {});
+                            }
+                            setEpisodeEnded(false);
+                            setEndCardDismissed(true);
+                          }}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 border-0 text-xs font-medium text-white cursor-pointer"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" />
+                          <span>Replay</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onNavigate(`/anime/${anime.slug}`)}
+                          className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-madder-600 hover:bg-madder-500 border-0 text-xs font-semibold text-white cursor-pointer"
+                        >
+                          <span>Series Details</span>
+                          <ChevronRight className="w-3.5 h-3.5" />
+                        </button>
                       </div>
                     </div>
                   )}
@@ -2034,6 +3020,8 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
                   {/* Fullscreen Top Bar (auto-hides together with bottom controls) */}
                   {isFullscreen && (
                     <div
+                      data-player-interactive="true"
+                      onPointerDown={(e) => e.stopPropagation()}
                       onClick={(e) => e.stopPropagation()}
                       className={`absolute inset-x-0 top-0 z-20 flex items-center justify-between gap-3 bg-gradient-to-b from-black/90 via-black/45 to-transparent px-4 pt-3 pb-8 transition-opacity duration-300 ${
                         controlsVisible || !isPlaying
@@ -2065,6 +3053,8 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
 
                   {/* Interactive Controls Bar */}
                   <div
+                    data-player-interactive="true"
+                    onPointerDown={(e) => e.stopPropagation()}
                     onClick={(e) => e.stopPropagation()}
                     className={`absolute inset-x-0 bottom-0 z-20 bg-gradient-to-t from-black/95 via-black/70 to-transparent px-3 sm:px-4 pt-10 pb-3 transition-opacity duration-300 ${
                       controlsVisible || !isPlaying ? 'opacity-100' : 'opacity-0 pointer-events-none'
@@ -2933,6 +3923,158 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
                 }
                 className="w-full px-0 py-2 rounded-none bg-transparent border-0 border-b border-white/15 text-sm text-white focus:outline-none focus:border-madder-500"
               />
+            </div>
+
+            {/* Intro & Outro Timestamp Review / Override */}
+            <div className="pt-3 border-t border-white/10 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-xs font-semibold uppercase tracking-wider text-madder-300">
+                  Intro &amp; Outro Skip Timestamps
+                </h3>
+                <span className="text-[11px] font-mono text-slate-400">
+                  {skipTimes.source === 'admin'
+                    ? 'Admin Override'
+                    : skipTimes.source === 'detected'
+                      ? 'Auto-Detected'
+                      : skipTimes.source === 'season-reused'
+                        ? 'Season Reused'
+                        : 'Not Detected'}
+                </span>
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label htmlFor="admin-intro-start" className="block text-[11px] text-slate-400 mb-1">
+                    Intro Start (m:ss)
+                  </label>
+                  <input
+                    id="admin-intro-start"
+                    type="text"
+                    placeholder="e.g. 1:30"
+                    value={adminSkipForm.introStart}
+                    onChange={(e) =>
+                      setAdminSkipForm((prev) => ({ ...prev, introStart: e.target.value }))
+                    }
+                    className="w-full px-0 py-1.5 rounded-none bg-transparent border-0 border-b border-white/15 text-xs font-mono text-white focus:outline-none focus:border-madder-500"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="admin-intro-end" className="block text-[11px] text-slate-400 mb-1">
+                    Intro End (m:ss)
+                  </label>
+                  <input
+                    id="admin-intro-end"
+                    type="text"
+                    placeholder="e.g. 3:00"
+                    value={adminSkipForm.introEnd}
+                    onChange={(e) =>
+                      setAdminSkipForm((prev) => ({ ...prev, introEnd: e.target.value }))
+                    }
+                    className="w-full px-0 py-1.5 rounded-none bg-transparent border-0 border-b border-white/15 text-xs font-mono text-white focus:outline-none focus:border-madder-500"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="admin-outro-start" className="block text-[11px] text-slate-400 mb-1">
+                    Outro Start (m:ss)
+                  </label>
+                  <input
+                    id="admin-outro-start"
+                    type="text"
+                    placeholder="e.g. 22:00"
+                    value={adminSkipForm.outroStart}
+                    onChange={(e) =>
+                      setAdminSkipForm((prev) => ({ ...prev, outroStart: e.target.value }))
+                    }
+                    className="w-full px-0 py-1.5 rounded-none bg-transparent border-0 border-b border-white/15 text-xs font-mono text-white focus:outline-none focus:border-madder-500"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="admin-outro-end" className="block text-[11px] text-slate-400 mb-1">
+                    Outro End (m:ss)
+                  </label>
+                  <input
+                    id="admin-outro-end"
+                    type="text"
+                    placeholder="e.g. 23:30"
+                    value={adminSkipForm.outroEnd}
+                    onChange={(e) =>
+                      setAdminSkipForm((prev) => ({ ...prev, outroEnd: e.target.value }))
+                    }
+                    className="w-full px-0 py-1.5 rounded-none bg-transparent border-0 border-b border-white/15 text-xs font-mono text-white focus:outline-none focus:border-madder-500"
+                  />
+                </div>
+              </div>
+              <div className="flex items-center justify-end gap-4">
+                {skipTimes.source === 'admin' && (
+                  <button
+                    type="button"
+                    disabled={savingSkipOverride}
+                    onClick={async () => {
+                      if (!firebaseUser) return;
+                      setSavingSkipOverride(true);
+                      try {
+                        const token = await firebaseUser.getIdToken();
+                        const res = await fetch(
+                          `/api/skip-times/override?animeSlug=${encodeURIComponent(anime.slug)}&episodeId=${encodeURIComponent(episode.id)}`,
+                          {
+                            method: 'DELETE',
+                            headers: { Authorization: `Bearer ${token}` },
+                          }
+                        );
+                        if (!res.ok) throw new Error('Unable to reset timestamps.');
+                        clientSkipTimesCache.delete(`${anime.slug}__${episode.id}`);
+                        setSkipTimes(EMPTY_SKIP_TIMES);
+                        notify('info', 'Reset episode skip timestamps to automatic detection.');
+                      } catch {
+                        notify('error', 'Could not reset skip timestamps.');
+                      } finally {
+                        setSavingSkipOverride(false);
+                      }
+                    }}
+                    className="p-0 bg-transparent border-0 text-[11px] font-medium text-slate-400 hover:text-white cursor-pointer"
+                  >
+                    Reset to Auto
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={savingSkipOverride}
+                  onClick={async () => {
+                    if (!firebaseUser) return;
+                    setSavingSkipOverride(true);
+                    try {
+                      const token = await firebaseUser.getIdToken();
+                      const res = await fetch('/api/skip-times/override', {
+                        method: 'POST',
+                        headers: {
+                          'Content-Type': 'application/json',
+                          Authorization: `Bearer ${token}`,
+                        },
+                        body: JSON.stringify({
+                          animeSlug: anime.slug,
+                          episodeId: episode.id,
+                          introStart: parseTimestampInput(adminSkipForm.introStart),
+                          introEnd: parseTimestampInput(adminSkipForm.introEnd),
+                          outroStart: parseTimestampInput(adminSkipForm.outroStart),
+                          outroEnd: parseTimestampInput(adminSkipForm.outroEnd),
+                          durationSeconds: duration || episode.durationSeconds,
+                        }),
+                      });
+                      if (!res.ok) throw new Error('Failed to save timestamps');
+                      const saved = (await res.json()) as EpisodeSkipTimes;
+                      clientSkipTimesCache.set(`${anime.slug}__${episode.id}`, saved);
+                      setSkipTimes(saved);
+                      notify('success', 'Saved Intro/Outro skip timestamps.');
+                    } catch {
+                      notify('error', 'Could not save Intro/Outro timestamps.');
+                    } finally {
+                      setSavingSkipOverride(false);
+                    }
+                  }}
+                  className="p-0 bg-transparent border-0 text-xs font-semibold text-sky-400 hover:text-sky-300 cursor-pointer"
+                >
+                  {savingSkipOverride ? 'Saving...' : 'Save Skip Timestamps'}
+                </button>
+              </div>
             </div>
 
             <div className="flex items-center justify-end gap-5 pt-2">

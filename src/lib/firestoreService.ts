@@ -17,6 +17,7 @@ import {
   OperationType,
   db,
   handleFirestoreError,
+  isFirestoreOfflineError,
   isPrimaryAdminEmail,
   normalizeEmail,
 } from './firebase';
@@ -137,6 +138,21 @@ export function ensureUserProfile(user: User, fallbackName?: string): Promise<Us
         updatedAt: now,
       };
     } catch (error) {
+      if (isFirestoreOfflineError(error)) {
+        const now = Date.now();
+        return {
+          uid: user.uid,
+          displayName,
+          email,
+          photoURL,
+          bio: '',
+          preferredQuality: '1080p',
+          autoPlayNext: true,
+          accountStatus: 'active',
+          createdAt: now,
+          updatedAt: now,
+        };
+      }
       handleFirestoreError(error, OperationType.WRITE, `users/${user.uid}`);
     }
   })();

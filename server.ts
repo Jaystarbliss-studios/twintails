@@ -31,9 +31,74 @@ import { fetchAndProxyStream } from './src/utils/hlsProxyLogic.ts';
 import { extractMangaChapters, extractMangaPages } from './src/utils/mangaExtractor.ts';
 import { resolveAnimeSeasons } from './src/utils/animeSeasonsResolver.ts';
 import { streamEpisodeDownloadToResponse } from './src/utils/episodeDownloadServer.ts';
+import {
+  clearAdminSkipOverride,
+  resolveEpisodeSkipTimes,
+  saveAdminSkipOverride,
+} from './src/utils/skipTimesResolver.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+
+const PRIMARY_ADMIN_EMAIL = 'johnrufai242@gmail.com';
+
+function loadFirebaseWebApiKey(): string {
+  const fromEnv = (process.env.VITE_FIREBASE_API_KEY || '').trim();
+  if (fromEnv) return fromEnv;
+  try {
+    const cfgPath = path.resolve(__dirname, 'firebase-applet-config.json');
+    if (fs.existsSync(cfgPath)) {
+      const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as { apiKey?: string };
+      if (parsed.apiKey) return String(parsed.apiKey).trim();
+    }
+  } catch {
+    // ignore
+  }
+  return '';
+}
+
+async function verifyAdminBearerToken(
+  authHeader: string | undefined
+): Promise<{ ok: boolean; email?: string; error?: string }> {
+  const raw = String(authHeader || '').trim();
+  const match = raw.match(/^Bearer\s+(.+)$/i);
+  if (!match || !match[1]) {
+    return { ok: false, error: 'Admin authentication required.' };
+  }
+  const idToken = match[1].trim();
+  const apiKey = loadFirebaseWebApiKey();
+  if (!apiKey) {
+    return { ok: false, error: 'Authentication service is not configured.' };
+  }
+  try {
+    const res = await fetch(
+      `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(apiKey)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ idToken }),
+        signal: AbortSignal.timeout(5000),
+      }
+    );
+    if (!res.ok) {
+      return { ok: false, error: 'Invalid or expired admin session.' };
+    }
+    const data = (await res.json()) as {
+      users?: Array<{ email?: string; emailVerified?: boolean; localId?: string }>;
+    };
+    const user = data.users?.[0];
+    const email = (user?.email || '').trim().toLowerCase();
+    if (!user || !email || !user.emailVerified) {
+      return { ok: false, error: 'Verified admin account required.' };
+    }
+    if (email !== PRIMARY_ADMIN_EMAIL) {
+      return { ok: false, error: 'Admin privileges required.' };
+    }
+    return { ok: true, email };
+  } catch {
+    return { ok: false, error: 'Unable to verify admin credentials.' };
+  }
+}
 
 interface ServerRoom {
   roomCode: string;
@@ -237,6 +302,109 @@ async function startServer() {
       res.setHeader('Cache-Control', 'public, max-age=1800, stale-while-revalidate=3600');
     }
     res.status(result.status).json(result.body);
+  });
+
+  app.get('/api/skip-times', async (req, res) => {
+    const animeSlug = String(req.query.animeSlug || '').trim().slice(0, 128);
+    const animeTitle = String(req.query.title || '').trim().slice(0, 180);
+    const episodeId = String(req.query.episodeId || '').trim().slice(0, 128);
+    const episodeNumber = Number(req.query.episode || 1);
+    const seasonNumber = req.query.season ? Number(req.query.season) : undefined;
+    const anilistId = req.query.anilistId ? Number(req.query.anilistId) : undefined;
+    const malId = req.query.malId ? Number(req.query.malId) : undefined;
+    const durationSeconds = req.query.duration ? Number(req.query.duration) : undefined;
+    const mediaType = req.query.mediaType ? String(req.query.mediaType).slice(0, 32) : undefined;
+
+    if (!animeSlug || !episodeId) {
+      res.status(400).json({ error: 'animeSlug and episodeId are required.' });
+      return;
+    }
+
+    const result = await resolveEpisodeSkipTimes({
+      animeSlug,
+      animeTitle: animeTitle || animeSlug,
+      anilistId: anilistId && Number.isInteger(anilistId) && anilistId > 0 ? anilistId : undefined,
+      malId: malId && Number.isInteger(malId) && malId > 0 ? malId : undefined,
+      seasonNumber:
+        seasonNumber && Number.isInteger(seasonNumber) && seasonNumber > 0
+          ? seasonNumber
+          : undefined,
+      episodeNumber:
+        Number.isFinite(episodeNumber) && episodeNumber > 0 ? Math.floor(episodeNumber) : 1,
+      episodeId,
+      durationSeconds:
+        durationSeconds && Number.isFinite(durationSeconds) && durationSeconds > 0
+          ? durationSeconds
+          : undefined,
+      mediaType,
+    });
+
+    if (result.source === 'admin') {
+      res.setHeader('Cache-Control', 'no-store');
+    } else {
+      res.setHeader('Cache-Control', 'public, max-age=300, stale-while-revalidate=600');
+    }
+    res.json(result);
+  });
+
+  app.post('/api/skip-times/override', async (req, res) => {
+    const authCheck = await verifyAdminBearerToken(req.headers.authorization);
+    if (!authCheck.ok) {
+      res.status(403).json({ error: authCheck.error || 'Forbidden' });
+      return;
+    }
+
+    const body = (req.body || {}) as Record<string, unknown>;
+    const animeSlug = String(body.animeSlug || '').trim().slice(0, 128);
+    const episodeId = String(body.episodeId || '').trim().slice(0, 128);
+    if (!animeSlug || !episodeId) {
+      res.status(400).json({ error: 'animeSlug and episodeId are required.' });
+      return;
+    }
+
+    const parseOptionalNum = (val: unknown): number | null => {
+      if (val === null || val === undefined || val === '') return null;
+      const num = Number(val);
+      return Number.isFinite(num) && num >= 0 ? num : null;
+    };
+
+    const introStart = parseOptionalNum(body.introStart);
+    const introEnd = parseOptionalNum(body.introEnd);
+    const outroStart = parseOptionalNum(body.outroStart);
+    const outroEnd = parseOptionalNum(body.outroEnd);
+    const durationSeconds = parseOptionalNum(body.durationSeconds) ?? undefined;
+
+    const saved = saveAdminSkipOverride({
+      animeSlug,
+      episodeId,
+      introStart,
+      introEnd,
+      outroStart,
+      outroEnd,
+      durationSeconds,
+      updatedBy: authCheck.email,
+    });
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(saved);
+  });
+
+  app.delete('/api/skip-times/override', async (req, res) => {
+    const authCheck = await verifyAdminBearerToken(req.headers.authorization);
+    if (!authCheck.ok) {
+      res.status(403).json({ error: authCheck.error || 'Forbidden' });
+      return;
+    }
+
+    const animeSlug = String(req.query.animeSlug || '').trim().slice(0, 128);
+    const episodeId = String(req.query.episodeId || '').trim().slice(0, 128);
+    if (!animeSlug || !episodeId) {
+      res.status(400).json({ error: 'animeSlug and episodeId are required.' });
+      return;
+    }
+
+    clearAdminSkipOverride(animeSlug, episodeId);
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ ok: true });
   });
 
   app.get('/api/manga/chapters', async (req, res) => {

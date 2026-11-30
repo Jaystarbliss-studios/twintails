@@ -96,7 +96,7 @@ export function useKeyboardShortcuts({
           onNavigate(result.action.path);
           break;
         case 'player':
-          // Prevent page scrolling on Space when toggling video playback
+          // Prevent page scrolling on Space or Arrow keys when controlling video playback
           if (result.action.command === 'toggle_play' && (e.code === 'Space' || e.key === ' ')) {
             // Avoid double toggle if focus is directly on a button that handles Space natively
             if (target?.tagName?.toUpperCase() !== 'BUTTON') {
@@ -104,6 +104,9 @@ export function useKeyboardShortcuts({
             } else {
               return;
             }
+          }
+          if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+            e.preventDefault();
           }
           window.dispatchEvent(
             new CustomEvent(PLAYER_SHORTCUT_EVENT, { detail: { command: result.action.command } })

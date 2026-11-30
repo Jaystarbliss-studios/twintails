@@ -46,8 +46,21 @@ export function ProfilePage({ onNavigate }: ProfilePageProps) {
     sendVerificationEmail,
     logout,
   } = useAuth();
-  const { catalog, allKnownAnime, watchlist, watchHistory, notify } = useLibrary();
-  const { allKnownManga, mangaLibrary, readingHistory } = useManga();
+  const {
+    catalog,
+    allKnownAnime,
+    watchlist,
+    watchHistory,
+    notify,
+    fetchOrGetAnimeBySlug,
+  } = useLibrary();
+  const {
+    allKnownManga,
+    mangaLibrary,
+    readingProgress,
+    readingHistory,
+    fetchOrGetMangaBySlug,
+  } = useManga();
   const mangaMap = useMemo(() => new Map(allKnownManga.map((m) => [m.id, m])), [allKnownManga]);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -87,10 +100,83 @@ export function ProfilePage({ onNavigate }: ProfilePageProps) {
   }, [firebaseUser]);
 
   const animeMap = useMemo(() => new Map(allKnownAnime.map((a) => [a.id, a])), [allKnownAnime]);
+
+  // Hydrate any external anime in watchHistory or watchlist so Continue Watching and Watch History always show every watched anime
+  useEffect(() => {
+    const seen = new Set<string>();
+    for (const h of watchHistory) {
+      if (!animeMap.has(h.animeId) && h.animeId.startsWith('anilist-') && !seen.has(h.animeId)) {
+        seen.add(h.animeId);
+        void fetchOrGetAnimeBySlug(h.animeId);
+      }
+    }
+    for (const w of watchlist) {
+      if (!animeMap.has(w.animeId) && w.animeId.startsWith('anilist-') && !seen.has(w.animeId)) {
+        seen.add(w.animeId);
+        void fetchOrGetAnimeBySlug(w.animeId);
+      }
+    }
+  }, [watchHistory, watchlist, animeMap, fetchOrGetAnimeBySlug]);
+
+  // Hydrate any external manga in readingHistory or readingProgress
+  useEffect(() => {
+    const seen = new Set<string>();
+    for (const rh of readingHistory) {
+      if (!mangaMap.has(rh.mangaId) && rh.mangaId.startsWith('anilist-') && !seen.has(rh.mangaId)) {
+        seen.add(rh.mangaId);
+        void fetchOrGetMangaBySlug(rh.mangaId);
+      }
+    }
+    for (const rp of readingProgress) {
+      if (!mangaMap.has(rp.mangaId) && rp.mangaId.startsWith('anilist-') && !seen.has(rp.mangaId)) {
+        seen.add(rp.mangaId);
+        void fetchOrGetMangaBySlug(rp.mangaId);
+      }
+    }
+  }, [readingHistory, readingProgress, mangaMap, fetchOrGetMangaBySlug]);
+
   const continueWatching = useMemo(
-    () => getContinueWatchingItems(watchHistory, allKnownAnime),
+    () => getContinueWatchingItems(watchHistory, allKnownAnime, { includeCompleted: true }),
     [watchHistory, allKnownAnime]
   );
+
+  const continueReadingManga = useMemo(() => {
+    const sorted = [...readingHistory].sort((a, b) => b.lastReadAt - a.lastReadAt);
+    const seenManga = new Set<string>();
+    const list: Array<{
+      manga: NonNullable<ReturnType<typeof mangaMap.get>>;
+      chapterId: string;
+      chapterNumber: number;
+      chapterTitle: string;
+      lastPage: number;
+      totalPages: number;
+      completed: boolean;
+      progressPercent: number;
+    }> = [];
+
+    for (const rh of sorted) {
+      if (seenManga.has(rh.mangaId)) continue;
+      const manga = mangaMap.get(rh.mangaId);
+      if (!manga) continue;
+      seenManga.add(rh.mangaId);
+      const total = Math.max(1, rh.totalPages || 1);
+      const pct = rh.completed
+        ? 100
+        : Math.min(100, Math.max(4, Math.round((rh.lastPage / total) * 100)));
+      list.push({
+        manga,
+        chapterId: rh.chapterId,
+        chapterNumber: rh.chapterNumber,
+        chapterTitle: rh.chapterTitle,
+        lastPage: rh.lastPage,
+        totalPages: rh.totalPages,
+        completed: rh.completed,
+        progressPercent: pct,
+      });
+    }
+    return list;
+  }, [readingHistory, mangaMap]);
+
   const personalizedRecs = useMemo(
     () => getPersonalizedRecommendations(catalog, watchHistory, watchlist, 8),
     [catalog, watchHistory, watchlist]
@@ -276,7 +362,87 @@ export function ProfilePage({ onNavigate }: ProfilePageProps) {
         <ContinueWatchingRail
           items={continueWatching}
           onResume={(slug, episodeId) => onNavigate(`/watch/${slug}/${episodeId}`)}
+          onViewAll={() => setActiveSection('history')}
         />
+
+        {/* Continue Reading Manga Rail */}
+        {continueReadingManga.length > 0 && (
+          <section className="space-y-4">
+            <div className="flex items-end justify-between gap-4">
+              <h2 className="font-display text-xl sm:text-2xl font-semibold tracking-tight text-white">
+                Continue Reading Manga
+              </h2>
+              <button
+                type="button"
+                onClick={() => setActiveSection('history')}
+                className="text-xs sm:text-sm font-medium text-madder-400 hover:text-madder-300 whitespace-nowrap cursor-pointer bg-transparent border-0 p-0"
+              >
+                View All
+              </button>
+            </div>
+
+            <div className="flex items-stretch gap-3 sm:gap-4 overflow-x-auto scrollbar-hide pb-2">
+              {continueReadingManga.map((item) => (
+                <article
+                  key={`${item.manga.id}-${item.chapterId}`}
+                  className="group w-[205px] sm:w-[280px] shrink-0"
+                >
+                  <div className="relative aspect-video rounded-xl bg-[#171825] overflow-hidden border border-white/[0.08] group-hover:border-madder-500/55 transition-colors">
+                    <img
+                      src={item.manga.bannerImage || item.manga.coverImage}
+                      alt={`${item.manga.title} Chapter ${item.chapterNumber}`}
+                      referrerPolicy="no-referrer"
+                      className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
+                    />
+                    <div className="absolute inset-0 bg-gradient-to-t from-[#07070B]/95 via-black/35 to-transparent" />
+
+                    <img
+                      src={item.manga.coverImage}
+                      alt=""
+                      referrerPolicy="no-referrer"
+                      className="absolute bottom-2.5 left-2.5 w-8 h-11 rounded object-cover border border-white/20 shadow-md"
+                    />
+
+                    <button
+                      type="button"
+                      aria-label={`Continue reading ${item.manga.title} Chapter ${item.chapterNumber}`}
+                      onClick={() => onNavigate(`/read/${item.manga.slug}/${item.chapterId}`)}
+                      className="absolute inset-0 w-full h-full cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-madder-500 bg-transparent border-0"
+                    />
+
+                    <span className="pointer-events-none absolute bottom-2 right-2.5 text-[11px] font-mono tabular-nums text-slate-100 drop-shadow-[0_1px_4px_rgba(0,0,0,0.95)]">
+                      {item.completed
+                        ? 'Finished'
+                        : `Page ${item.lastPage}/${Math.max(1, item.totalPages)}`}
+                    </span>
+
+                    <div className="pointer-events-none absolute inset-x-0 bottom-0 h-1 bg-white/15">
+                      <div
+                        className="h-full bg-madder-500"
+                        style={{ width: `${item.progressPercent}%` }}
+                      />
+                    </div>
+                  </div>
+
+                  <div className="pt-2">
+                    <button
+                      type="button"
+                      onClick={() => onNavigate(`/read/${item.manga.slug}/${item.chapterId}`)}
+                      className="min-w-0 text-left w-full cursor-pointer p-0 bg-transparent border-0"
+                    >
+                      <p className="font-display text-sm font-semibold text-white hover:text-madder-300 transition-colors truncate">
+                        {item.manga.title}
+                      </p>
+                      <p className="text-xs text-slate-400 truncate mt-0.5">
+                        Ch. {item.chapterNumber} · {item.chapterTitle}
+                      </p>
+                    </button>
+                  </div>
+                </article>
+              ))}
+            </div>
+          </section>
+        )}
 
         {/* Viewing Statistics Row */}
         <section className="grid grid-cols-2 lg:grid-cols-5 gap-6" aria-label="Viewing statistics">

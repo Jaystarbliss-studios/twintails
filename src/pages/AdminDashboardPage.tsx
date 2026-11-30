@@ -656,7 +656,7 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
       };
     });
     setImporterOpen(false);
-    notify('success', `Imported official metadata for "${englishTitle}" from AniList.`);
+    notify('success', `Imported metadata for "${englishTitle}".`);
   };
 
   const handleAniListMangaSelected = (media: AniListMediaResult) => {
@@ -726,7 +726,7 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
       };
     });
     setImporterOpen(false);
-    notify('success', `Imported official metadata for "${englishTitle}" from AniList.`);
+    notify('success', `Imported metadata for "${englishTitle}".`);
   };
 
   const handleAddGenre = async (e: React.FormEvent) => {
@@ -879,7 +879,7 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                       className="inline-flex items-center gap-1.5 p-0 bg-transparent border-0 text-xs font-semibold text-madder-300 hover:text-madder-200 cursor-pointer"
                     >
                       <Search className="w-3.5 h-3.5 text-madder-400" />
-                      <span>Import from AniList</span>
+                      <span>Import Metadata</span>
                     </button>
                     <button
                       type="button"
@@ -1537,7 +1537,7 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                       className="inline-flex items-center justify-center gap-1.5 p-0 bg-transparent border-0 text-sm font-semibold text-slate-200 hover:text-madder-300 cursor-pointer"
                     >
                       <Search className="w-4 h-4 text-madder-400" />
-                      <span>Import from AniList</span>
+                      <span>Import Metadata</span>
                     </button>
                     <button
                       type="button"
@@ -2012,7 +2012,7 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                       className="inline-flex items-center gap-1.5 p-0 bg-transparent border-0 text-xs font-semibold text-madder-300 hover:text-madder-200 cursor-pointer"
                     >
                       <Search className="w-3.5 h-3.5 text-madder-400" />
-                      <span>Import from AniList</span>
+                      <span>Import Metadata</span>
                     </button>
                     <button
                       type="button"
@@ -2351,7 +2351,7 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                       className="inline-flex items-center justify-center gap-1.5 p-0 bg-transparent border-0 text-sm font-semibold text-slate-200 hover:text-amber-300 cursor-pointer"
                     >
                       <Search className="w-4 h-4 text-amber-400" />
-                      <span>Import from AniList</span>
+                      <span>Import Metadata</span>
                     </button>
                     <button
                       type="button"

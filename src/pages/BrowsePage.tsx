@@ -178,7 +178,7 @@ export function BrowsePage({ mode = 'discover', initialSearch = '', onNavigate }
 
         if (!result.ok || !result.data) {
           setAnilistNotice(
-            result.error || 'Live AniList sync temporarily unavailable; showing curated catalog titles.'
+            result.error || 'Showing available library titles while catalog reconnects.'
           );
           return;
         }
@@ -307,7 +307,7 @@ export function BrowsePage({ mode = 'discover', initialSearch = '', onNavigate }
               {loadingAniList && (
                 <span className="inline-flex items-center gap-1 text-xs text-madder-300 font-mono">
                   <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  <span>Syncing AniList...</span>
+                  <span>Loading library...</span>
                 </span>
               )}
             </p>
@@ -615,7 +615,7 @@ export function BrowsePage({ mode = 'discover', initialSearch = '', onNavigate }
               className="inline-flex items-center gap-2 p-0 bg-transparent border-0 text-xs font-semibold text-madder-400 hover:text-madder-300 disabled:opacity-50 transition-colors cursor-pointer"
             >
               {loadingAniList && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-              <span>Load More Japanese Anime from AniList</span>
+              <span>Load More Anime</span>
             </button>
           </div>
         )}

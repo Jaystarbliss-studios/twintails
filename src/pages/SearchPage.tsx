@@ -65,7 +65,7 @@ export function SearchPage({ initialSearch = '', onNavigate }: SearchPageProps) 
         if (controller.signal.aborted) return;
         if (!result.ok || !result.data) {
           setLiveError(
-            result.error || 'Live AniList search is temporarily unreachable; showing curated titles.'
+            result.error || 'Showing available library titles while search reconnects.'
           );
           return;
         }
@@ -305,7 +305,7 @@ export function SearchPage({ initialSearch = '', onNavigate }: SearchPageProps) 
                 {loadingLive && (
                   <span className="inline-flex items-center gap-1.5 text-xs text-madder-300 font-mono">
                     <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    <span>Fetching live AniList catalog...</span>
+                    <span>Searching our library...</span>
                   </span>
                 )}
               </div>

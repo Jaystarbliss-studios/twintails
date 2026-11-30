@@ -419,7 +419,7 @@ export function MangaHomePage({ onNavigate }: MangaHomePageProps) {
               {loadingLiveManga && (
                 <span className="inline-flex items-center gap-1.5 text-madder-300">
                   <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  <span>Searching AniList manga catalog...</span>
+                  <span>Searching our manga library...</span>
                 </span>
               )}
             </div>

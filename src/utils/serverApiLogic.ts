@@ -412,8 +412,8 @@ export async function searchAniListCatalog(params: {
           body: {
             error:
               response.status === 429
-                ? 'AniList rate limit reached. Try again shortly.'
-                : 'AniList lookup failed.',
+                ? 'Search is temporarily busy. Please try again shortly.'
+                : 'Catalog search is temporarily unavailable.',
             results: [],
           },
         };
@@ -430,7 +430,7 @@ export async function searchAniListCatalog(params: {
     } catch {
       return {
         status: 502,
-        body: { error: 'Unable to reach AniList metadata service.', results: [] },
+        body: { error: 'Unable to reach the catalog service right now.', results: [] },
       };
     } finally {
       anilistInFlight.delete(cacheKey);
@@ -448,7 +448,7 @@ export async function fetchAniListMediaById(params: {
   const id = Number(params.id || 0);
   const type = String(params.type || 'ANIME').toUpperCase() === 'MANGA' ? 'MANGA' : 'ANIME';
   if (!Number.isInteger(id) || id <= 0) {
-    return { status: 400, body: { error: 'Valid AniList media id is required.' } };
+    return { status: 400, body: { error: 'Valid media id is required.' } };
   }
 
   const cacheKey = `media:${type}:${id}`;
@@ -513,8 +513,8 @@ export async function fetchAniListMediaById(params: {
           body: {
             error:
               response.status === 429
-                ? 'AniList rate limit reached. Try again shortly.'
-                : 'AniList lookup failed.',
+                ? 'Catalog lookup is temporarily busy. Please try again shortly.'
+                : 'Catalog lookup failed.',
           },
         };
       }
@@ -523,7 +523,7 @@ export async function fetchAniListMediaById(params: {
       setBoundedAniListCache(cacheKey, payload);
       return { status: 200, body: payload };
     } catch {
-      return { status: 502, body: { error: 'Unable to reach AniList metadata service.' } };
+      return { status: 502, body: { error: 'Unable to reach catalog service.' } };
     } finally {
       anilistInFlight.delete(cacheKey);
     }
