@@ -21,7 +21,10 @@ interface CacheEntry<T> {
 
 const EPISODE_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
 const MAL_ID_CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
-const OVERRIDES_FILE = path.resolve(process.cwd(), '.twintails-skip-overrides.json');
+const OVERRIDES_FILE =
+  process.env.VERCEL === '1'
+    ? path.join('/tmp', '.twintails-skip-overrides.json')
+    : path.resolve(process.cwd(), '.twintails-skip-overrides.json');
 
 const episodeCache = new Map<string, CacheEntry<EpisodeSkipTimes>>();
 const seasonOpCache = new Map<string, CacheEntry<{ intro: SkipSegment | null; outro: SkipSegment | null }>>();

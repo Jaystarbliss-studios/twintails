@@ -399,7 +399,20 @@ export function NovelProvider({ children }: { children: React.ReactNode }) {
       }
 
       const res = await fetch(`/api/novels/chapters?${qs.toString()}`);
-      const data = (await res.json()) as ResolvedNovelChaptersResponse;
+      const rawText = await res.text();
+      let data: ResolvedNovelChaptersResponse & { error?: string };
+      try {
+        data = JSON.parse(rawText) as ResolvedNovelChaptersResponse & { error?: string };
+      } catch {
+        throw new Error(
+          res.ok
+            ? 'Received invalid chapter list response.'
+            : `Chapter service unavailable (HTTP ${res.status}).`
+        );
+      }
+      if (!res.ok && (!Array.isArray(data.chapters) || data.chapters.length === 0)) {
+        throw new Error(data.error || `Unable to load chapters (HTTP ${res.status}).`);
+      }
       if (Array.isArray(data.availableSources) && data.availableSources.length > 0) {
         setAvailableSources(data.availableSources);
       }
@@ -428,7 +441,17 @@ export function NovelProvider({ children }: { children: React.ReactNode }) {
       if (sourceId) qs.set('source', sourceId);
 
       const res = await fetch(`/api/novels/read?${qs.toString()}`);
-      const data = (await res.json()) as Partial<ScrapedNovelChapter> & { error?: string };
+      const rawText = await res.text();
+      let data: Partial<ScrapedNovelChapter> & { error?: string };
+      try {
+        data = JSON.parse(rawText) as Partial<ScrapedNovelChapter> & { error?: string };
+      } catch {
+        throw new Error(
+          res.ok
+            ? 'Received invalid chapter response.'
+            : `Chapter currently unavailable from external sources (HTTP ${res.status}).`
+        );
+      }
       if (!res.ok || !Array.isArray(data.paragraphs) || data.paragraphs.length === 0) {
         throw new Error(data.error || 'Chapter currently unavailable from external sources');
       }

@@ -14,12 +14,15 @@ export function OPTIONS() {
 export async function GET(request: Request) {
   const { searchParams } = new URL(request.url);
   const kindParam = searchParams.get('kind');
+  const audioParam = (searchParams.get('audio') || '').toLowerCase();
   const result = await fetchAndProxyStream({
     url: searchParams.get('url') || undefined,
     referer: searchParams.get('referer') || undefined,
-    userAgent: searchParams.get('ua') || undefined,
+    userAgent: searchParams.get('ua') || request.headers.get('user-agent') || undefined,
     rangeHeader: request.headers.get('range') || undefined,
     kind: kindParam === 'image' ? 'image' : 'stream',
+    preferredAudio:
+      audioParam === 'dub' ? 'dub' : audioParam === 'sub' ? 'sub' : undefined,
   });
 
   if (result.errorBody) {

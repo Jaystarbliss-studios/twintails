@@ -4,7 +4,7 @@ import { assertSafeRemoteUrl } from '../../../utils/hlsProxyLogic.ts';
 export const NOVEL_SCRAPER_USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
-export const NOVEL_FETCH_TIMEOUT_MS = 8_000;
+export const NOVEL_FETCH_TIMEOUT_MS = process.env.VERCEL === '1' ? 4_200 : 8_000;
 const MAX_REDIRECT_HOPS = 4;
 
 export function isHostAllowed(hostname: string, allowedHosts: string[]): boolean {

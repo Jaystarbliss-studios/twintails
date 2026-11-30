@@ -927,7 +927,8 @@ export async function downloadNovelChapterForOffline(
   if (resolvedSource) qs.set('source', resolvedSource);
 
   const res = await fetch(`/api/novels/read?${qs.toString()}`, { signal });
-  const data = (await res.json()) as {
+  const rawText = await res.text();
+  let data: {
     title?: string;
     paragraphs?: string[];
     contentText?: string;
@@ -939,6 +940,11 @@ export async function downloadNovelChapterForOffline(
     chapterUrl?: string;
     error?: string;
   };
+  try {
+    data = JSON.parse(rawText);
+  } catch {
+    throw new Error(`Chapter ${chapter.number} returned an invalid response (HTTP ${res.status}).`);
+  }
 
   if (!res.ok || !Array.isArray(data.paragraphs) || data.paragraphs.length === 0) {
     throw new Error(data.error || `Chapter ${chapter.number} is unavailable from external sources.`);

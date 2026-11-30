@@ -160,16 +160,26 @@ export async function resolveNovelChapters(params: {
   const attemptedSources: string[] = [];
 
   // Search providers in parallel so exact canonical matches (score 90-100) win over weak partial matches
+  const providerSearchBudgetMs = process.env.VERCEL === '1' ? 5_200 : 12_000;
   const rankedMatches = (
     await Promise.all(
       providersToTry.map(async (provider) => {
         attemptedSources.push(provider.id);
+        let timer: ReturnType<typeof setTimeout> | undefined;
         try {
-          const found = await searchBestNovelOnProvider(provider, queryCandidates);
+          const timeoutPromise = new Promise<null>((resolve) => {
+            timer = setTimeout(() => resolve(null), providerSearchBudgetMs);
+          });
+          const found = await Promise.race([
+            searchBestNovelOnProvider(provider, queryCandidates),
+            timeoutPromise,
+          ]);
           if (!found) return null;
           return { provider, match: found.match, score: found.score };
         } catch {
           return null;
+        } finally {
+          if (timer) clearTimeout(timer);
         }
       })
     )
