@@ -81,4 +81,27 @@ describe('Multi-Source Novels Engine Security & Scraping Logic', () => {
       assert.deepEqual(novel.chapters, []);
     }
   });
+
+  it('keeps AllNovelFull as #1 default source and registers WuxiaWorldEU with strict allowlist', async () => {
+    const { listNovelSources } = await import('../lib/novels/providers/index.ts');
+    const sources = listNovelSources();
+    assert.equal(sources[0]?.id, 'allnovelfull');
+    assert.ok(sources.some((s) => s.id === 'wuxiaworldeu'));
+
+    assert.equal(isHostAllowed('wuxiaworld.eu', ['wuxiaworld.eu']), true);
+    assert.equal(isHostAllowed('evil-wuxiaworld.eu', ['wuxiaworld.eu']), false);
+
+    const wweuWatermark = `
+      <div id="chapter-content">
+        <p>First sentence of the chapter.</p>
+        <p>Read latest chapters at wuxiaworld.eu now!</p>
+        <p>Second sentence of the chapter.</p>
+      </div>
+    `;
+    const $ = cheerio.load(wweuWatermark);
+    assert.deepEqual(extractCleanParagraphs($, ['#chapter-content']), [
+      'First sentence of the chapter.',
+      'Second sentence of the chapter.',
+    ]);
+  });
 });

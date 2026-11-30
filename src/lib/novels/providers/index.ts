@@ -7,9 +7,10 @@ import type {
   ScrapedNovelChapter,
 } from '../types.ts';
 import { allNovelFullProvider } from './allNovelFullProvider.ts';
+import { wuxiaworldEuProvider } from './wuxiaworldEuProvider.ts';
+import { readNovelFullProvider } from './readNovelFullProvider.ts';
 import { novelsPlProvider } from './novelsPlProvider.ts';
 import { novelFireProvider } from './novelFireProvider.ts';
-import { readNovelFullProvider } from './readNovelFullProvider.ts';
 import {
   assertAllowedNovelUrl,
   buildSearchTitleCandidates,
@@ -19,9 +20,10 @@ import {
 
 export const NOVEL_PROVIDERS: NovelProvider[] = [
   allNovelFullProvider,
+  wuxiaworldEuProvider,
+  readNovelFullProvider,
   novelsPlProvider,
   novelFireProvider,
-  readNovelFullProvider,
 ];
 
 const PROVIDER_MAP = new Map<string, NovelProvider>(
@@ -97,14 +99,32 @@ export function findProviderForChapterUrl(chapterUrl: string): NovelProvider | n
 
 async function searchBestNovelOnProvider(
   provider: NovelProvider,
+  cleanTitle: string,
   queryCandidates: string[]
-): Promise<{ match: NovelSearchResult; score: number } | null> {
+): Promise<{ match: NovelSearchResult; score: number } | { diagnostic: string }> {
   let bestMatch: NovelSearchResult | null = null;
   let bestScore = 0;
+  let lastErrorMsg = '';
+  let sawAnyResult = false;
 
-  for (const query of queryCandidates.slice(0, 3)) {
+  // Put both primary alias (queryCandidates[0]) and clean user title up front so canonical titles match in 1 round-trip
+  const orderedQueries: string[] = [];
+  const seenQ = new Set<string>();
+  const pushQ = (q: string) => {
+    const k = q.trim().toLowerCase();
+    if (k && !seenQ.has(k)) {
+      seenQ.add(k);
+      orderedQueries.push(q.trim());
+    }
+  };
+  if (queryCandidates[0]) pushQ(queryCandidates[0]);
+  pushQ(cleanTitle);
+  for (const q of queryCandidates) pushQ(q);
+
+  const runSingleQuery = async (query: string): Promise<'ok' | 'blocked' | 'error'> => {
     try {
       const results = await provider.search(query);
+      if (results.length > 0) sawAnyResult = true;
       for (const candidate of results) {
         const score = scoreNovelTitleMatch(queryCandidates, candidate.title);
         if (score > bestScore) {
@@ -112,17 +132,38 @@ async function searchBestNovelOnProvider(
           bestMatch = candidate;
         }
       }
-      // Strong match found; no need to hammer extra search queries on this provider
-      if (bestScore >= 85) break;
-    } catch {
-      // ignore failed query and try next candidate
+      return 'ok';
+    } catch (err) {
+      lastErrorMsg = err instanceof Error ? err.message : 'search-error';
+      if (/HTTP\s*(?:401|403|429|503)/i.test(lastErrorMsg)) {
+        return 'blocked';
+      }
+      return 'error';
     }
+  };
+
+  // Run top 2 distinct queries in parallel (cuts latency from 2-3x down to 1 round-trip)
+  const firstBatch = orderedQueries.slice(0, 2);
+  const firstOutcomes = await Promise.all(firstBatch.map((q) => runSingleQuery(q)));
+
+  const wasBlocked = firstOutcomes.includes('blocked');
+  if (!wasBlocked && bestScore < 85 && orderedQueries[2]) {
+    await runSingleQuery(orderedQueries[2]);
   }
 
-  if (!bestMatch || bestScore < 48) {
-    return null;
+  if (bestMatch && bestScore >= 48) {
+    return { match: bestMatch, score: bestScore };
   }
-  return { match: bestMatch, score: bestScore };
+
+  if (lastErrorMsg) {
+    const blockedMatch = lastErrorMsg.match(/HTTP\s*(\d+)/i);
+    if (blockedMatch) {
+      return { diagnostic: `blocked:${blockedMatch[1]}` };
+    }
+    return { diagnostic: `err:${lastErrorMsg.slice(0, 48)}` };
+  }
+
+  return { diagnostic: sawAnyResult ? `low-score:${bestScore}` : 'no-match' };
 }
 
 export async function resolveNovelChapters(params: {
@@ -163,31 +204,28 @@ export async function resolveNovelChapters(params: {
   const sourceDiagnostics: Record<string, string> = {};
 
   // Search providers in parallel so exact canonical matches (score 90-100) win over weak partial matches
-  const providerSearchBudgetMs = process.env.VERCEL === '1' ? 5_200 : 12_000;
+  const providerSearchBudgetMs = process.env.VERCEL === '1' ? 4_200 : 12_000;
   const rankedMatches = (
     await Promise.all(
       providersToTry.map(async (provider) => {
         attemptedSources.push(provider.id);
         let timer: ReturnType<typeof setTimeout> | undefined;
         try {
-          const timeoutPromise = new Promise<null>((resolve) => {
+          const timeoutPromise = new Promise<{ diagnostic: string }>((resolve) => {
             timer = setTimeout(() => {
-              sourceDiagnostics[provider.id] = 'search-timeout';
-              resolve(null);
+              resolve({ diagnostic: 'search-timeout' });
             }, providerSearchBudgetMs);
           });
-          const found = await Promise.race([
-            searchBestNovelOnProvider(provider, queryCandidates),
+          const outcome = await Promise.race([
+            searchBestNovelOnProvider(provider, cleanTitle, queryCandidates),
             timeoutPromise,
           ]);
-          if (!found) {
-            if (!sourceDiagnostics[provider.id]) {
-              sourceDiagnostics[provider.id] = 'no-match';
-            }
+          if ('diagnostic' in outcome) {
+            sourceDiagnostics[provider.id] = outcome.diagnostic;
             return null;
           }
-          sourceDiagnostics[provider.id] = `matched:${found.score}`;
-          return { provider, match: found.match, score: found.score };
+          sourceDiagnostics[provider.id] = `matched:${outcome.score}`;
+          return { provider, match: outcome.match, score: outcome.score };
         } catch (err) {
           sourceDiagnostics[provider.id] =
             err instanceof Error ? `err:${err.message.slice(0, 60)}` : 'search-error';

@@ -6,6 +6,7 @@ import {
   extractChapterNumber,
   extractCleanParagraphs,
   fetchHtmlFromAllowedHost,
+  isBlockedHttpStatus,
 } from './shared.ts';
 
 const BASE_URL = 'https://allnovelfull.net';
@@ -27,6 +28,8 @@ export const allNovelFullProvider: NovelProvider = {
     if (!cleanQuery) return [];
 
     let response: { ok: boolean; html: string; finalUrl: string } | null = null;
+    let lastStatus = 0;
+    let lastError: unknown = null;
     for (const baseCandidate of [BASE_URL, 'https://novgo.net']) {
       try {
         const res = await fetchHtmlFromAllowedHost(
@@ -34,15 +37,24 @@ export const allNovelFullProvider: NovelProvider = {
           ALLOWED_HOSTS,
           { referer: `${baseCandidate}/` }
         );
+        lastStatus = res.status;
         if (res.ok && res.html) {
           response = res;
           break;
         }
-      } catch {
-        // try next mirror host
+      } catch (err) {
+        lastError = err;
       }
     }
-    if (!response) return [];
+    if (!response) {
+      if (isBlockedHttpStatus(lastStatus)) {
+        throw new Error(`HTTP ${lastStatus}`);
+      }
+      if (lastError instanceof Error) {
+        throw lastError;
+      }
+      return [];
+    }
     const { html, finalUrl } = response;
 
     const originBase = new URL(finalUrl).origin;

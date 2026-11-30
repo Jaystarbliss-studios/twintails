@@ -11,6 +11,7 @@ import {
   extractChapterNumber,
   extractCleanParagraphs,
   fetchHtmlFromAllowedHost,
+  isBlockedHttpStatus,
 } from './shared.ts';
 
 const BASE_URL = 'https://www.novels.pl';
@@ -78,10 +79,16 @@ export const novelsPlProvider: NovelProvider = {
     if (!cleanQuery) return [];
 
     const searchUrl = `${BASE_URL}/?search=${encodeURIComponent(cleanQuery)}`;
-    const { ok, html } = await fetchHtmlFromAllowedHost(searchUrl, ALLOWED_HOSTS, {
+    const { ok, status, html } = await fetchHtmlFromAllowedHost(searchUrl, ALLOWED_HOSTS, {
       referer: `${BASE_URL}/`,
     });
-    if (!ok || !html) return [];
+    if (!ok) {
+      if (isBlockedHttpStatus(status)) {
+        throw new Error(`HTTP ${status}`);
+      }
+      return [];
+    }
+    if (!html) return [];
 
     const $ = cheerio.load(html);
     const results: NovelSearchResult[] = [];
