@@ -50,6 +50,10 @@ service cloud.firestore {
       return id is string && id.size() >= 1 && id.size() <= 200 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
 
+    function isValidDayKey(dayKey) {
+      return dayKey is string && dayKey.size() == 10 && dayKey.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$');
+    }
+
     // ------------------------------------------------------------------
     // Validation Blueprints
     // ------------------------------------------------------------------
@@ -61,7 +65,7 @@ service cloud.firestore {
         && data.email is string && data.email.size() >= 3 && data.email.size() <= 160
         && data.photoURL is string && data.photoURL.size() <= 60000
         && data.bio is string && data.bio.size() <= 300
-        && data.preferredQuality is string && data.preferredQuality in ['1080p', '720p', '480p']
+        && data.preferredQuality is string && data.preferredQuality in ['auto', '1080p', '720p', '480p', '360p', '240p']
         && data.autoPlayNext is bool
         && (!('accountStatus' in data) || (data.accountStatus is string && data.accountStatus in ['active', 'suspended']))
         && data.createdAt is timestamp
@@ -146,6 +150,90 @@ service cloud.firestore {
         && data.lastReadAt is timestamp;
     }
 
+    function isValidNovelLibraryEntry(data, userId, novelId) {
+      return data.keys().hasAll(['userId', 'novelId', 'status', 'isBookmarked', 'isFavorite', 'updatedAt'])
+        && data.keys().hasOnly(['userId', 'novelId', 'status', 'isBookmarked', 'isFavorite', 'updatedAt'])
+        && data.userId is string && data.userId == userId && data.userId.size() >= 1 && data.userId.size() <= 128
+        && data.novelId is string && data.novelId == novelId && isValidId(data.novelId)
+        && data.status is string && data.status in ['reading', 'plan_to_read', 'completed', 'on_hold', 'dropped']
+        && data.isBookmarked is bool
+        && data.isFavorite is bool
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidNovelProgressEntry(data, userId, novelId) {
+      return data.keys().hasAll(['userId', 'novelId', 'novelSlug', 'chapterId', 'chapterNumber', 'chapterTitle', 'scrollPercentage', 'paragraphIndex', 'completedChapterIds', 'lastReadAt'])
+        && data.keys().hasOnly(['userId', 'novelId', 'novelSlug', 'chapterId', 'chapterNumber', 'chapterTitle', 'scrollPercentage', 'paragraphIndex', 'completedChapterIds', 'lastReadAt'])
+        && data.userId is string && data.userId == userId && data.userId.size() >= 1 && data.userId.size() <= 128
+        && data.novelId is string && data.novelId == novelId && isValidId(data.novelId)
+        && data.novelSlug is string && data.novelSlug.size() >= 1 && data.novelSlug.size() <= 128
+        && isValidExtendedId(data.chapterId)
+        && data.chapterNumber is int && data.chapterNumber >= 1 && data.chapterNumber <= 5000
+        && data.chapterTitle is string && data.chapterTitle.size() >= 1 && data.chapterTitle.size() <= 160
+        && data.scrollPercentage is int && data.scrollPercentage >= 0 && data.scrollPercentage <= 100
+        && data.paragraphIndex is int && data.paragraphIndex >= 0 && data.paragraphIndex <= 10000
+        && data.completedChapterIds is list && data.completedChapterIds.size() <= 200
+        && (data.completedChapterIds.size() == 0 || data.completedChapterIds[0] is string)
+        && data.lastReadAt is timestamp;
+    }
+
+    function isValidDailyAllowanceEntry(data, userId, dayKey) {
+      return data.keys().hasAll(['userId', 'dayKey', 'startedEpisodeKeys', 'usedCount', 'updatedAt'])
+        && data.keys().hasOnly(['userId', 'dayKey', 'startedEpisodeKeys', 'usedCount', 'updatedAt'])
+        && data.userId is string && data.userId == userId && data.userId.size() >= 1 && data.userId.size() <= 128
+        && data.dayKey is string && data.dayKey == dayKey && isValidDayKey(data.dayKey)
+        && data.startedEpisodeKeys is list && data.startedEpisodeKeys.size() <= 50
+        && (data.startedEpisodeKeys.size() == 0 || data.startedEpisodeKeys[0] is string)
+        && data.usedCount is int && data.usedCount >= 0 && data.usedCount <= 50
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidStudentVerificationRequest(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'fullName', 'studentIdOrCohort', 'verificationNote', 'status', 'reviewedBy', 'reviewNote', 'submittedAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'fullName', 'studentIdOrCohort', 'verificationNote', 'status', 'reviewedBy', 'reviewNote', 'submittedAt', 'updatedAt'])
+        && data.uid is string && data.uid == userId && data.uid.size() >= 1 && data.uid.size() <= 128
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 160
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 60
+        && data.fullName is string && data.fullName.size() >= 2 && data.fullName.size() <= 100
+        && data.studentIdOrCohort is string && data.studentIdOrCohort.size() >= 2 && data.studentIdOrCohort.size() <= 100
+        && data.verificationNote is string && data.verificationNote.size() <= 600
+        && data.status is string && data.status in ['pending', 'approved', 'rejected']
+        && data.reviewedBy is string && data.reviewedBy.size() <= 128
+        && data.reviewNote is string && data.reviewNote.size() <= 300
+        && data.submittedAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidVerifiedStudentBadge(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'studentIdOrCohort', 'grantedBy', 'grantedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'studentIdOrCohort', 'grantedBy', 'grantedAt'])
+        && data.uid is string && data.uid == userId && data.uid.size() >= 1 && data.uid.size() <= 128
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 160
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 60
+        && data.studentIdOrCohort is string && data.studentIdOrCohort.size() >= 2 && data.studentIdOrCohort.size() <= 100
+        && data.grantedBy is string && data.grantedBy.size() >= 1 && data.grantedBy.size() <= 128
+        && data.grantedAt is timestamp;
+    }
+
+    function isValidPremiumApplicationEntry(data, applicationId) {
+      return data.keys().hasAll(['id', 'uid', 'email', 'displayName', 'countryCode', 'currency', 'amountFormatted', 'amountMinor', 'paymentProvider', 'paymentStatus', 'stripeSessionId', 'note', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'uid', 'email', 'displayName', 'countryCode', 'currency', 'amountFormatted', 'amountMinor', 'paymentProvider', 'paymentStatus', 'stripeSessionId', 'note', 'createdAt', 'updatedAt'])
+        && data.id is string && data.id == applicationId && isValidId(data.id)
+        && isValidId(data.uid)
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 160
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 60
+        && data.countryCode is string && data.countryCode.size() >= 2 && data.countryCode.size() <= 8
+        && data.currency is string && data.currency.size() >= 3 && data.currency.size() <= 8
+        && data.amountFormatted is string && data.amountFormatted.size() >= 1 && data.amountFormatted.size() <= 32
+        && data.amountMinor is int && data.amountMinor >= 0 && data.amountMinor <= 100000000
+        && data.paymentProvider is string && data.paymentProvider == 'stripe'
+        && data.paymentStatus is string && data.paymentStatus in ['application_submitted', 'checkout_pending', 'active', 'cancelled']
+        && data.stripeSessionId is string && data.stripeSessionId.size() <= 160
+        && data.note is string && data.note.size() <= 400
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     function isValidReview(data, reviewId) {
       return data.keys().hasAll(['animeId', 'userId', 'authorName', 'authorPhoto', 'rating', 'title', 'body', 'createdAt', 'updatedAt'])
         && data.keys().hasOnly(['animeId', 'userId', 'authorName', 'authorPhoto', 'rating', 'title', 'body', 'createdAt', 'updatedAt'])
@@ -178,7 +266,7 @@ service cloud.firestore {
 
     function isValidVideoSource(data, sourceId) {
       return data.keys().hasAll(['animeId', 'episodeId', 'sourceType', 'url1080p', 'url720p', 'url480p', 'embedUrl', 'licenseNote', 'updatedBy', 'updatedAt'])
-        && data.keys().hasOnly(['animeId', 'episodeId', 'sourceType', 'url1080p', 'url720p', 'url480p', 'embedUrl', 'dubUrl1080p', 'dubUrl720p', 'dubUrl480p', 'dubEmbedUrl', 'licenseNote', 'updatedBy', 'updatedAt'])
+        && data.keys().hasOnly(['animeId', 'episodeId', 'sourceType', 'url1080p', 'url720p', 'url480p', 'url360p', 'url240p', 'embedUrl', 'dubUrl1080p', 'dubUrl720p', 'dubUrl480p', 'dubUrl360p', 'dubUrl240p', 'dubEmbedUrl', 'licenseNote', 'updatedBy', 'updatedAt'])
         && isValidId(data.animeId)
         && isValidId(data.episodeId)
         && sourceId == (data.animeId + '__' + data.episodeId)
@@ -186,10 +274,14 @@ service cloud.firestore {
         && data.url1080p is string && data.url1080p.size() <= 500
         && data.url720p is string && data.url720p.size() <= 500
         && data.url480p is string && data.url480p.size() <= 500
+        && (!('url360p' in data) || (data.url360p is string && data.url360p.size() <= 500))
+        && (!('url240p' in data) || (data.url240p is string && data.url240p.size() <= 500))
         && data.embedUrl is string && data.embedUrl.size() <= 500
         && (!('dubUrl1080p' in data) || (data.dubUrl1080p is string && data.dubUrl1080p.size() <= 500))
         && (!('dubUrl720p' in data) || (data.dubUrl720p is string && data.dubUrl720p.size() <= 500))
         && (!('dubUrl480p' in data) || (data.dubUrl480p is string && data.dubUrl480p.size() <= 500))
+        && (!('dubUrl360p' in data) || (data.dubUrl360p is string && data.dubUrl360p.size() <= 500))
+        && (!('dubUrl240p' in data) || (data.dubUrl240p is string && data.dubUrl240p.size() <= 500))
         && (!('dubEmbedUrl' in data) || (data.dubEmbedUrl is string && data.dubEmbedUrl.size() <= 500))
         && data.licenseNote is string && data.licenseNote.size() <= 240
         && data.updatedBy is string && data.updatedBy.size() >= 1 && data.updatedBy.size() <= 128
@@ -198,12 +290,13 @@ service cloud.firestore {
 
     function isValidAnimeCatalogItem(data, animeId) {
       return data.keys().hasAll(['id', 'slug', 'title', 'alternativeTitle', 'synopsis', 'genres', 'releaseYear', 'studio', 'director', 'communityRating', 'ratingCount', 'popularityScore', 'totalSeasons', 'episodeCount', 'type', 'airingStatus', 'contentRating', 'posterImage', 'coverImage', 'broadcastDay', 'broadcastTime', 'collections', 'seasons', 'similarIds', 'isFeatured', 'isNewRelease', 'isTrending', 'isHD', 'watchCount', 'deleted', 'updatedBy', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'slug', 'anilistId', 'linkedMangaSlug', 'title', 'alternativeTitle', 'synopsis', 'genres', 'releaseYear', 'studio', 'director', 'communityRating', 'ratingCount', 'popularityScore', 'totalSeasons', 'episodeCount', 'type', 'airingStatus', 'contentRating', 'posterImage', 'coverImage', 'broadcastDay', 'broadcastTime', 'collections', 'seasons', 'similarIds', 'hasSub', 'hasDub', 'isFeatured', 'isNewRelease', 'isTrending', 'isHD', 'watchCount', 'deleted', 'updatedBy', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'slug', 'anilistId', 'linkedMangaSlug', 'linkedNovelSlug', 'title', 'alternativeTitle', 'synopsis', 'genres', 'releaseYear', 'studio', 'director', 'communityRating', 'ratingCount', 'popularityScore', 'totalSeasons', 'episodeCount', 'type', 'airingStatus', 'contentRating', 'posterImage', 'coverImage', 'broadcastDay', 'broadcastTime', 'collections', 'seasons', 'similarIds', 'hasSub', 'hasDub', 'isFeatured', 'isNewRelease', 'isTrending', 'isHD', 'watchCount', 'deleted', 'updatedBy', 'updatedAt'])
         && isValidId(data.id)
         && data.id == animeId
         && isValidId(data.slug)
         && (!('anilistId' in data) || data.anilistId is int)
         && (!('linkedMangaSlug' in data) || (data.linkedMangaSlug is string && data.linkedMangaSlug.size() <= 128))
+        && (!('linkedNovelSlug' in data) || (data.linkedNovelSlug is string && data.linkedNovelSlug.size() <= 128))
         && data.title is string && data.title.size() >= 1 && data.title.size() <= 160
         && data.alternativeTitle is string && data.alternativeTitle.size() <= 160
         && data.synopsis is string && data.synopsis.size() <= 2000
@@ -242,12 +335,13 @@ service cloud.firestore {
 
     function isValidMangaCatalogItem(data, mangaId) {
       return data.keys().hasAll(['id', 'slug', 'title', 'alternativeTitle', 'author', 'artist', 'synopsis', 'genres', 'releaseYear', 'publicationStatus', 'demographic', 'totalChapters', 'latestChapterNumber', 'latestChapterTitle', 'communityRating', 'ratingCount', 'popularityScore', 'readCount', 'coverImage', 'bannerImage', 'collections', 'similarMangaIds', 'isFeatured', 'isTrending', 'isNewRelease', 'deleted', 'updatedBy', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'slug', 'anilistId', 'linkedAnimeSlug', 'title', 'alternativeTitle', 'author', 'artist', 'synopsis', 'genres', 'releaseYear', 'publicationStatus', 'demographic', 'totalChapters', 'latestChapterNumber', 'latestChapterTitle', 'communityRating', 'ratingCount', 'popularityScore', 'readCount', 'coverImage', 'bannerImage', 'collections', 'similarMangaIds', 'isFeatured', 'isTrending', 'isNewRelease', 'deleted', 'updatedBy', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'slug', 'anilistId', 'linkedAnimeSlug', 'linkedNovelSlug', 'title', 'alternativeTitle', 'author', 'artist', 'synopsis', 'genres', 'releaseYear', 'publicationStatus', 'demographic', 'totalChapters', 'latestChapterNumber', 'latestChapterTitle', 'communityRating', 'ratingCount', 'popularityScore', 'readCount', 'coverImage', 'bannerImage', 'collections', 'similarMangaIds', 'isFeatured', 'isTrending', 'isNewRelease', 'deleted', 'updatedBy', 'updatedAt'])
         && isValidId(data.id)
         && data.id == mangaId
         && isValidId(data.slug)
         && (!('anilistId' in data) || data.anilistId is int)
         && (!('linkedAnimeSlug' in data) || (data.linkedAnimeSlug is string && data.linkedAnimeSlug.size() <= 128))
+        && (!('linkedNovelSlug' in data) || (data.linkedNovelSlug is string && data.linkedNovelSlug.size() <= 128))
         && data.title is string && data.title.size() >= 1 && data.title.size() <= 160
         && data.alternativeTitle is string && data.alternativeTitle.size() <= 160
         && data.author is string && data.author.size() >= 1 && data.author.size() <= 120
@@ -465,6 +559,116 @@ service cloud.firestore {
           && incoming().diff(existing()).affectedKeys().hasOnly(['chapterNumber', 'chapterTitle', 'lastPage', 'totalPages', 'completed', 'lastReadAt']);
         allow delete: if isValidId(userId) && isValidExtendedId(chapterKey) && isOwner(userId);
       }
+
+      // Light Novel Library subcollection
+      match /novelLibrary/{novelId} {
+        allow get: if isValidId(userId) && isValidId(novelId) && isOwner(userId);
+        allow list: if isValidId(userId) && isSignedIn() && resource.data.userId == request.auth.uid && request.auth.uid == userId;
+        allow create: if isValidId(userId) && isValidId(novelId)
+          && isOwner(userId)
+          && isValidNovelLibraryEntry(incoming(), userId, novelId)
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(userId) && isValidId(novelId)
+          && isOwner(userId)
+          && isValidNovelLibraryEntry(incoming(), userId, novelId)
+          && incoming().userId == existing().userId
+          && incoming().novelId == existing().novelId
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'isBookmarked', 'isFavorite', 'updatedAt']);
+        allow delete: if isValidId(userId) && isValidId(novelId) && isOwner(userId);
+      }
+
+      // Light Novel Reading Progress subcollection (1 doc per novel)
+      match /novelProgress/{novelId} {
+        allow get: if isValidId(userId) && isValidId(novelId) && isOwner(userId);
+        allow list: if isValidId(userId) && isSignedIn() && resource.data.userId == request.auth.uid && request.auth.uid == userId;
+        allow create: if isValidId(userId) && isValidId(novelId)
+          && isOwner(userId)
+          && isValidNovelProgressEntry(incoming(), userId, novelId)
+          && incoming().lastReadAt == request.time;
+        allow update: if isValidId(userId) && isValidId(novelId)
+          && isOwner(userId)
+          && isValidNovelProgressEntry(incoming(), userId, novelId)
+          && incoming().userId == existing().userId
+          && incoming().novelId == existing().novelId
+          && incoming().lastReadAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['novelSlug', 'chapterId', 'chapterNumber', 'chapterTitle', 'scrollPercentage', 'paragraphIndex', 'completedChapterIds', 'lastReadAt']);
+        allow delete: if isValidId(userId) && isValidId(novelId) && isOwner(userId);
+      }
+
+      // Daily Free Episode Allowance subcollection (keyed by YYYY-MM-DD viewing day)
+      match /dailyAllowance/{dayKey} {
+        allow get: if isValidId(userId) && isValidDayKey(dayKey) && (isOwner(userId) || isAdmin());
+        allow list: if isValidId(userId) && isSignedIn() && resource.data.userId == request.auth.uid && request.auth.uid == userId;
+        allow create: if isValidId(userId) && isValidDayKey(dayKey)
+          && isOwner(userId)
+          && isValidDailyAllowanceEntry(incoming(), userId, dayKey)
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(userId) && isValidDayKey(dayKey)
+          && isOwner(userId)
+          && isValidDailyAllowanceEntry(incoming(), userId, dayKey)
+          && incoming().userId == existing().userId
+          && incoming().dayKey == existing().dayKey
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['startedEpisodeKeys', 'usedCount', 'updatedAt']);
+        allow delete: if isValidId(userId) && isValidDayKey(dayKey) && isAdmin();
+      }
+    }
+
+    // Jaystarbliss Studios Student Verification Applications
+    match /studentVerifications/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isValidId(userId)
+        && isValidStudentVerificationRequest(incoming(), userId)
+        && incoming().submittedAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          (isOwner(userId) && incoming().status == 'pending' && incoming().reviewedBy == '') ||
+          (isAdmin() && incoming().reviewedBy == request.auth.uid)
+        );
+      allow update: if isValidId(userId)
+        && isValidStudentVerificationRequest(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().updatedAt == request.time
+        && (
+          (isOwner(userId) && incoming().status == 'pending' && incoming().reviewedBy == '') ||
+          (isAdmin() && incoming().reviewedBy == request.auth.uid)
+        );
+      allow delete: if isValidId(userId) && isAdmin();
+    }
+
+    // Verified Jaystarbliss Studios Student Registry (unlimited anime access)
+    match /verifiedStudents/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isSignedIn();
+      allow create, update: if isValidId(userId)
+        && isAdmin()
+        && isValidVerifiedStudentBadge(incoming(), userId)
+        && incoming().grantedBy == request.auth.uid
+        && incoming().grantedAt == request.time;
+      allow delete: if isValidId(userId) && isAdmin();
+    }
+
+    // Premium Membership Applications (Stripe checkout readiness)
+    match /premiumApplications/{applicationId} {
+      allow get: if isValidId(applicationId) && isSignedIn() && (existing().uid == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (isAdmin() || resource.data.uid == request.auth.uid);
+      allow create: if isValidId(applicationId)
+        && isSignedIn()
+        && incoming().uid == request.auth.uid
+        && isValidPremiumApplicationEntry(incoming(), applicationId)
+        && incoming().paymentStatus in ['application_submitted', 'checkout_pending']
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(applicationId)
+        && isAdmin()
+        && isValidPremiumApplicationEntry(incoming(), applicationId)
+        && incoming().id == existing().id
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+      allow delete: if isValidId(applicationId) && isAdmin();
     }
 
     // Public reviewer display cards (No PII)
@@ -548,7 +752,7 @@ service cloud.firestore {
         && incoming().episodeId == existing().episodeId
         && incoming().updatedBy == request.auth.uid
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly(['sourceType', 'url1080p', 'url720p', 'url480p', 'embedUrl', 'dubUrl1080p', 'dubUrl720p', 'dubUrl480p', 'dubEmbedUrl', 'licenseNote', 'updatedBy', 'updatedAt']);
+        && incoming().diff(existing()).affectedKeys().hasOnly(['sourceType', 'url1080p', 'url720p', 'url480p', 'url360p', 'url240p', 'embedUrl', 'dubUrl1080p', 'dubUrl720p', 'dubUrl480p', 'dubUrl360p', 'dubUrl240p', 'dubEmbedUrl', 'licenseNote', 'updatedBy', 'updatedAt']);
       allow delete: if isValidCompositeId(sourceId) && isAdmin();
     }
 

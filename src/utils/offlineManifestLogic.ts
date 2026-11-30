@@ -31,6 +31,14 @@ export function buildOfflineChapterKey(mangaSlug: string, chapterId: string): st
   return `ch::${mangaSlug}::${chapterId}`;
 }
 
+export function buildOfflineNovelChapterKey(novelSlug: string, chapterId: string): string {
+  return `novel::${novelSlug}::${chapterId}`;
+}
+
+export function buildNovelBatchDownloadKey(novelSlug: string, batchIndex: number): string {
+  return `novel_batch::${novelSlug}::${batchIndex}`;
+}
+
 export function buildSegmentStorageKey(
   episodeKey: string,
   kind: 'seg' | 'key' | 'map' | 'direct',
@@ -41,6 +49,68 @@ export function buildSegmentStorageKey(
 
 export function buildMangaPageStorageKey(chapterKey: string, pageNumber: number): string {
   return `${chapterKey}::page::${pageNumber}`;
+}
+
+export interface NovelChapterBatch<T extends { number: number }> {
+  batchIndex: number;
+  label: string;
+  startNumber: number;
+  endNumber: number;
+  chapters: T[];
+}
+
+export const NOVEL_BATCH_SIZE = 100;
+
+export function buildNovelChapterBatches<T extends { number: number }>(
+  chapters: T[],
+  batchSize = NOVEL_BATCH_SIZE
+): NovelChapterBatch<T>[] {
+  if (!Array.isArray(chapters) || chapters.length === 0) return [];
+  const safeBatchSize = Math.max(1, Math.floor(batchSize));
+  const sorted = [...chapters].sort((a, b) => a.number - b.number);
+  const batches: NovelChapterBatch<T>[] = [];
+
+  for (let i = 0; i < sorted.length; i += safeBatchSize) {
+    const slice = sorted.slice(i, i + safeBatchSize);
+    const first = slice[0];
+    const last = slice[slice.length - 1];
+    const batchIndex = Math.floor(i / safeBatchSize);
+    batches.push({
+      batchIndex,
+      startNumber: first.number,
+      endNumber: last.number,
+      label: `Ch. ${first.number}–${last.number}`,
+      chapters: slice,
+    });
+  }
+
+  return batches;
+}
+
+export const GUEST_WATCH_CUTOFF_SECONDS = 300; // 5 minutes
+
+export function shouldRequireGuestWatchSignIn(params: {
+  isAuthenticated: boolean;
+  isOnline: boolean;
+  isPlayingSavedOffline: boolean;
+  currentTimeSeconds: number;
+}): boolean {
+  if (params.isAuthenticated) return false;
+  if (params.isPlayingSavedOffline) return false;
+  if (!params.isOnline) return false;
+  return params.currentTimeSeconds >= GUEST_WATCH_CUTOFF_SECONDS;
+}
+
+export function isGuestChapterAllowedOnline(params: {
+  isAuthenticated: boolean;
+  isOnline: boolean;
+  isSavedOffline: boolean;
+  chapterNumber: number;
+}): boolean {
+  if (params.isAuthenticated) return true;
+  if (params.isSavedOffline) return true;
+  if (!params.isOnline) return false;
+  return params.chapterNumber <= 1;
 }
 
 export function parseIdbMediaUri(uri: string): ParsedIdbMediaUri | null {

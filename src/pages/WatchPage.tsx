@@ -33,7 +33,11 @@ import { useOffline } from '../context/OfflineContext';
 import { VideoPlayer, type QualityLevelOption } from '../components/VideoPlayer';
 import { WatchPartyPanel, type PartyConnectionStatus } from '../components/WatchPartyPanel';
 import { downloadEpisodeVideo } from '../utils/episodeDownloader';
-import { buildOfflineEpisodeKey } from '../utils/offlineManifestLogic';
+import {
+  GUEST_WATCH_CUTOFF_SECONDS,
+  buildOfflineEpisodeKey,
+  shouldRequireGuestWatchSignIn,
+} from '../utils/offlineManifestLogic';
 import {
   computeRotatedSeekRatio,
   enterLandscapeFullscreen,
@@ -47,10 +51,24 @@ import {
 import {
   getWatchPartyFromFirestore,
   postWatchPartyMessageToFirestore,
+  recordUserDailyAllowanceEpisode,
+  subscribeUserDailyAllowance,
   subscribeWatchPartyMessages,
   subscribeWatchPartyRoom,
   syncWatchPartyRoomToFirestore,
 } from '../lib/firestoreService';
+import {
+  getAvailableMp4Qualities,
+  resolveMp4StreamUrl,
+} from '../utils/videoQualityLogic';
+import {
+  buildDailyEpisodeAllowanceKey,
+  DAILY_FREE_EPISODE_LIMIT,
+  evaluateEpisodeAllowance,
+  formatTimeUntilReset,
+  getLagosViewingDayKey,
+  getNextLagosResetTimestamp,
+} from '../utils/dailyAllowanceLogic';
 import type {
   Anime,
   AudioTrack,
@@ -109,6 +127,7 @@ import {
 } from '../utils/skipTimesLogic';
 
 const clientSkipTimesCache = new Map<string, EpisodeSkipTimes>();
+const ALLOWANCE_STORAGE_PREFIX = 'twintails_daily_allowance_v1_';
 
 interface WatchPageProps {
   slug: string;
@@ -119,7 +138,7 @@ interface WatchPageProps {
 }
 
 export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: WatchPageProps) {
-  const { firebaseUser, profile, isAdmin } = useAuth();
+  const { firebaseUser, profile, isAdmin, isVerifiedStudent, openSignInGate } = useAuth();
   const {
     getAnimeBySlug,
     fetchOrGetAnimeBySlug,
@@ -290,6 +309,7 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
   const restoredPositionRef = useRef<string | null>(null);
   const userHasSeekedRef = useRef<boolean>(false);
   const autoPlayNextEpisodeRef = useRef<boolean>(false);
+  const isPlayingSavedOfflineRef = useRef<boolean>(false);
 
   // Gesture & feedback refs
   const holdTimerRef = useRef<number | null>(null);
@@ -422,6 +442,41 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
     return 'sub';
   });
   const [subtitleLang, setSubtitleLang] = useState<SubtitleLang>('en');
+  const [captionMenuOpen, setCaptionMenuOpen] = useState(false);
+  const [playerSettingsMenuOpen, setPlayerSettingsMenuOpen] = useState(false);
+  const [captionSize, setCaptionSize] = useState<'sm' | 'md' | 'lg' | 'xl'>(() => {
+    try {
+      const saved = localStorage.getItem('twintails_caption_size');
+      if (saved === 'sm' || saved === 'md' || saved === 'lg' || saved === 'xl') return saved;
+    } catch {
+      // ignore
+    }
+    return 'md';
+  });
+  const [captionColor, setCaptionColor] = useState<'white' | 'yellow' | 'cyan' | 'green'>(() => {
+    try {
+      const saved = localStorage.getItem('twintails_caption_color');
+      if (saved === 'white' || saved === 'yellow' || saved === 'cyan' || saved === 'green') {
+        return saved;
+      }
+    } catch {
+      // ignore
+    }
+    return 'white';
+  });
+  const [captionBackdrop, setCaptionBackdrop] = useState<'outline' | 'dim' | 'solid' | 'none'>(
+    () => {
+      try {
+        const saved = localStorage.getItem('twintails_caption_backdrop');
+        if (saved === 'outline' || saved === 'dim' || saved === 'solid' || saved === 'none') {
+          return saved;
+        }
+      } catch {
+        // ignore
+      }
+      return 'outline';
+    }
+  );
   const [autoNext, setAutoNext] = useState(profile?.autoPlayNext ?? true);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [pseudoFullscreen, setPseudoFullscreen] = useState(false);
@@ -451,14 +506,253 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
     url1080p: '',
     url720p: '',
     url480p: '',
+    url360p: '',
+    url240p: '',
     embedUrl: '',
     dubUrl1080p: '',
     dubUrl720p: '',
     dubUrl480p: '',
+    dubUrl360p: '',
+    dubUrl240p: '',
     dubEmbedUrl: '',
     licenseNote: '',
   });
   const [savingSource, setSavingSource] = useState(false);
+  const pendingQualitySwitchRef = useRef<{
+    time: number;
+    wasPlaying: boolean;
+    rate: number;
+  } | null>(null);
+
+  // Daily 10-Episode Free Allowance (8:00 AM Africa/Lagos Reset)
+  const isUnlimitedViewer = Boolean(isAdmin || isVerifiedStudent);
+  const [allowanceDayKey, setAllowanceDayKey] = useState<string>(() =>
+    getLagosViewingDayKey(Date.now())
+  );
+  const [startedEpisodesToday, setStartedEpisodesToday] = useState<string[]>(() => {
+    const dk = getLagosViewingDayKey(Date.now());
+    try {
+      const raw = localStorage.getItem(`${ALLOWANCE_STORAGE_PREFIX}${dk}`);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          return Array.from(new Set(parsed.map((x) => String(x || '').trim()).filter(Boolean)));
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return [];
+  });
+  const [nextResetTimestampMs, setNextResetTimestampMs] = useState<number>(() =>
+    getNextLagosResetTimestamp(Date.now())
+  );
+
+  // Sync viewing day & server-authoritative daily allowance status
+  useEffect(() => {
+    let cancelled = false;
+    const actorParam = firebaseUser?.uid || clientId;
+    fetch(`/api/allowance/status?actorId=${encodeURIComponent(actorParam)}`)
+      .then((res) => (res.ok ? res.json() : null))
+      .then(
+        (
+          data: {
+            dayKey?: string;
+            nextResetMs?: number;
+            startedEpisodeKeys?: string[];
+          } | null
+        ) => {
+          if (cancelled || !data) return;
+          const serverDay = data.dayKey || getLagosViewingDayKey(Date.now());
+          setAllowanceDayKey(serverDay);
+          if (typeof data.nextResetMs === 'number' && data.nextResetMs > 0) {
+            setNextResetTimestampMs(data.nextResetMs);
+          }
+          if (Array.isArray(data.startedEpisodeKeys)) {
+            setStartedEpisodesToday((prev) => {
+              const merged = Array.from(
+                new Set([...prev, ...data.startedEpisodeKeys!.map((k) => String(k || '').trim())])
+              ).filter(Boolean);
+              if (merged.length === prev.length && merged.every((k, i) => k === prev[i])) {
+                return prev;
+              }
+              try {
+                localStorage.setItem(
+                  `${ALLOWANCE_STORAGE_PREFIX}${serverDay}`,
+                  JSON.stringify(merged)
+                );
+              } catch {
+                // ignore
+              }
+              return merged;
+            });
+          }
+        }
+      )
+      .catch(() => {
+        // fallback to local Africa/Lagos calculation when offline
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [firebaseUser?.uid, clientId, slug, episodeId]);
+
+  // Subscribe to Firestore dailyAllowance document for signed-in users across tabs/devices
+  useEffect(() => {
+    if (!firebaseUser || !isOnline || isUnlimitedViewer) return;
+    const unsub = subscribeUserDailyAllowance(
+      firebaseUser.uid,
+      allowanceDayKey,
+      (remoteKeys) => {
+        setStartedEpisodesToday((prev) => {
+          const merged = Array.from(new Set([...prev, ...remoteKeys])).filter(Boolean);
+          if (merged.length === prev.length && merged.every((k, i) => k === prev[i])) {
+            return prev;
+          }
+          try {
+            localStorage.setItem(
+              `${ALLOWANCE_STORAGE_PREFIX}${allowanceDayKey}`,
+              JSON.stringify(merged)
+            );
+          } catch {
+            // ignore
+          }
+          return merged;
+        });
+      },
+      () => {
+        // ignore transient offline errors
+      }
+    );
+    return () => unsub();
+  }, [firebaseUser, allowanceDayKey, isOnline, isUnlimitedViewer]);
+
+  // Periodically check if 8:00 AM Africa/Lagos reset threshold has been crossed while tab is open
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      const currentDayKey = getLagosViewingDayKey(Date.now());
+      if (currentDayKey !== allowanceDayKey) {
+        setAllowanceDayKey(currentDayKey);
+        setStartedEpisodesToday([]);
+        setNextResetTimestampMs(getNextLagosResetTimestamp(Date.now()));
+      }
+    }, 30000);
+    return () => window.clearInterval(timer);
+  }, [allowanceDayKey]);
+
+  const currentEpisodeAllowanceKey = useMemo(
+    () => (anime && episode ? buildDailyEpisodeAllowanceKey(anime.slug, episode.id) : ''),
+    [anime, episode]
+  );
+
+  const allowanceEvaluation = useMemo(
+    () =>
+      evaluateEpisodeAllowance({
+        startedEpisodeKeys: startedEpisodesToday,
+        targetEpisodeKey: currentEpisodeAllowanceKey,
+        isUnlimited: isUnlimitedViewer,
+        maxAllowance: DAILY_FREE_EPISODE_LIMIT,
+      }),
+    [startedEpisodesToday, currentEpisodeAllowanceKey, isUnlimitedViewer]
+  );
+
+  const lastConsumedSyncKeyRef = useRef<string>('');
+
+  // Consume 1 daily episode allowance slot as soon as an allowed episode is opened/started
+  useEffect(() => {
+    if (!anime || !episode || !currentEpisodeAllowanceKey) return;
+    if (!allowanceEvaluation.allowed) return;
+
+    if (allowanceEvaluation.newlyConsumed) {
+      const updated = allowanceEvaluation.updatedStartedEpisodeKeys;
+      setStartedEpisodesToday((prev) => {
+        if (updated.length === prev.length && updated.every((k, i) => k === prev[i])) {
+          return prev;
+        }
+        return updated;
+      });
+      try {
+        localStorage.setItem(
+          `${ALLOWANCE_STORAGE_PREFIX}${allowanceDayKey}`,
+          JSON.stringify(updated)
+        );
+      } catch {
+        // ignore
+      }
+      if (firebaseUser && isOnline) {
+        void recordUserDailyAllowanceEpisode(firebaseUser.uid, allowanceDayKey, updated);
+      }
+    }
+
+    // Sync consumption with server-authoritative ledger once per actor/day/episode
+    const actorParam = firebaseUser?.uid || clientId;
+    const syncKey = `${actorParam}__${allowanceDayKey}__${currentEpisodeAllowanceKey}`;
+    if (lastConsumedSyncKeyRef.current === syncKey) return;
+    lastConsumedSyncKeyRef.current = syncKey;
+
+    void fetch('/api/allowance/consume', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        actorId: actorParam,
+        animeSlug: anime.slug,
+        episodeId: episode.id,
+        isUnlimited: isUnlimitedViewer,
+        startedEpisodeKeys: allowanceEvaluation.updatedStartedEpisodeKeys,
+      }),
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then(
+        (
+          data: {
+            dayKey?: string;
+            nextResetMs?: number;
+            updatedStartedEpisodeKeys?: string[];
+          } | null
+        ) => {
+          if (!data) return;
+          if (data.dayKey && data.dayKey !== allowanceDayKey) {
+            setAllowanceDayKey(data.dayKey);
+          }
+          if (typeof data.nextResetMs === 'number' && data.nextResetMs > 0) {
+            setNextResetTimestampMs(data.nextResetMs);
+          }
+          if (Array.isArray(data.updatedStartedEpisodeKeys)) {
+            setStartedEpisodesToday((prev) => {
+              const merged = Array.from(
+                new Set([...prev, ...data.updatedStartedEpisodeKeys!])
+              ).filter(Boolean);
+              if (merged.length === prev.length && merged.every((k, i) => k === prev[i])) {
+                return prev;
+              }
+              try {
+                localStorage.setItem(
+                  `${ALLOWANCE_STORAGE_PREFIX}${data.dayKey || allowanceDayKey}`,
+                  JSON.stringify(merged)
+                );
+              } catch {
+                // ignore
+              }
+              return merged;
+            });
+          }
+        }
+      )
+      .catch(() => {
+        // offline fallback already persisted locally
+      });
+  }, [
+    anime?.slug,
+    episode?.id,
+    currentEpisodeAllowanceKey,
+    allowanceEvaluation.allowed,
+    allowanceEvaluation.newlyConsumed,
+    allowanceDayKey,
+    firebaseUser,
+    isOnline,
+    isUnlimitedViewer,
+    clientId,
+  ]);
 
   useEffect(() => {
     let cancelled = false;
@@ -515,7 +809,17 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
     return () => {
       cancelled = true;
     };
-  }, [providerConfigured, anime, episode, firestoreOrBundledSource, audioTrack]);
+  }, [
+    providerConfigured,
+    anime?.id,
+    anime?.slug,
+    anime?.anilistId,
+    episode?.id,
+    episode?.seasonNumber,
+    episode?.episodeNumber,
+    firestoreOrBundledSource?.sourceType,
+    audioTrack,
+  ]);
 
   const effectiveSource = useMemo(() => {
     if (!firestoreOrBundledSource) return null;
@@ -527,9 +831,13 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
     if (effectiveSource) {
       setAdminSourceForm({
         ...effectiveSource,
+        url360p: effectiveSource.url360p || '',
+        url240p: effectiveSource.url240p || '',
         dubUrl1080p: effectiveSource.dubUrl1080p || '',
         dubUrl720p: effectiveSource.dubUrl720p || '',
         dubUrl480p: effectiveSource.dubUrl480p || '',
+        dubUrl360p: effectiveSource.dubUrl360p || '',
+        dubUrl240p: effectiveSource.dubUrl240p || '',
         dubEmbedUrl: effectiveSource.dubEmbedUrl || '',
       });
     }
@@ -549,7 +857,9 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
       return Boolean(
         effectiveSource.dubUrl1080p ||
           effectiveSource.dubUrl720p ||
-          effectiveSource.dubUrl480p
+          effectiveSource.dubUrl480p ||
+          effectiveSource.dubUrl360p ||
+          effectiveSource.dubUrl240p
       );
     }
     if (effectiveSource.sourceType === 'embed') {
@@ -561,19 +871,20 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
   const resolvedAudioTrack: AudioTrack =
     audioTrack === 'dub' && hasDubStream ? 'dub' : 'sub';
 
-  // Resolve active video URL based on chosen audio track & quality
+  const availableMp4Qualities = useMemo(
+    () => getAvailableMp4Qualities(effectiveSource, resolvedAudioTrack),
+    [effectiveSource, resolvedAudioTrack]
+  );
+
+  // Resolve active video URL based on chosen audio track & quality (supporting Auto, 1080p, 720p, 480p, 360p, 240p)
   const activeVideoUrl = useMemo(() => {
-    if (!effectiveSource || effectiveSource.sourceType !== 'mp4') return '';
-    if (resolvedAudioTrack === 'dub') {
-      if (quality === '1080p')
-        return effectiveSource.dubUrl1080p || effectiveSource.dubUrl720p || effectiveSource.dubUrl480p || '';
-      if (quality === '720p')
-        return effectiveSource.dubUrl720p || effectiveSource.dubUrl1080p || effectiveSource.dubUrl480p || '';
-      return effectiveSource.dubUrl480p || effectiveSource.dubUrl720p || effectiveSource.dubUrl1080p || '';
-    }
-    if (quality === '1080p') return effectiveSource.url1080p || effectiveSource.url720p || effectiveSource.url480p;
-    if (quality === '720p') return effectiveSource.url720p || effectiveSource.url1080p || effectiveSource.url480p;
-    return effectiveSource.url480p || effectiveSource.url720p || effectiveSource.url1080p;
+    const connDownlink =
+      typeof navigator !== 'undefined' &&
+      'connection' in navigator &&
+      (navigator as unknown as { connection?: { downlink?: number } }).connection?.downlink
+        ? (navigator as unknown as { connection: { downlink: number } }).connection.downlink
+        : undefined;
+    return resolveMp4StreamUrl(effectiveSource, quality, resolvedAudioTrack, connDownlink);
   }, [effectiveSource, quality, resolvedAudioTrack]);
 
   const activeEmbedUrl = useMemo(() => {
@@ -735,7 +1046,7 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
 
   // Persist watch progress helper (skipped when offline or before saved Continue Watching resume settles)
   const persistProgress = useCallback(
-    (pos: number, dur: number, force = false) => {
+    (pos: number, dur: number, force = false, forceRemote = false) => {
       if (!anime || !episode || dur <= 0 || !isOnline) return;
       if (
         !force &&
@@ -747,15 +1058,18 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
         return;
       }
       const completed = isEpisodeCompleted(pos, dur);
-      void recordPlaybackProgress({
-        animeId: anime.id,
-        episodeId: episode.id,
-        episodeNumber: episode.episodeNumber,
-        episodeTitle: episode.title,
-        positionSeconds: pos,
-        durationSeconds: dur,
-        completed,
-      });
+      void recordPlaybackProgress(
+        {
+          animeId: anime.id,
+          episodeId: episode.id,
+          episodeNumber: episode.episodeNumber,
+          episodeTitle: episode.title,
+          positionSeconds: pos,
+          durationSeconds: dur,
+          completed,
+        },
+        { forceRemote: forceRemote || completed }
+      );
     },
     [anime, episode, isOnline, recordPlaybackProgress]
   );
@@ -868,15 +1182,65 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
     };
   }, [clearHideControlsTimer]);
 
+  const enforceGuestWatchGate = useCallback(
+    (videoEl?: HTMLVideoElement | null, candidateTime?: number): boolean => {
+      const checkTime = candidateTime ?? videoEl?.currentTime ?? 0;
+      if (
+        !shouldRequireGuestWatchSignIn({
+          isAuthenticated: Boolean(firebaseUser),
+          isOnline,
+          isPlayingSavedOffline: isPlayingSavedOfflineRef.current,
+          currentTimeSeconds: checkTime,
+        })
+      ) {
+        return false;
+      }
+
+      if (videoEl) {
+        if (!videoEl.paused) {
+          videoEl.pause();
+        }
+        const safeTime =
+          videoEl.currentTime < GUEST_WATCH_CUTOFF_SECONDS
+            ? videoEl.currentTime
+            : GUEST_WATCH_CUTOFF_SECONDS;
+        if (Math.abs(videoEl.currentTime - safeTime) > 0.25) {
+          try {
+            videoEl.currentTime = safeTime;
+          } catch {
+            // ignore if metadata not seekable
+          }
+        }
+        setCurrentTime(safeTime);
+        setScrubTime(safeTime);
+      }
+
+      setIsPlaying(false);
+      setControlsVisible(true);
+      if (isFullscreen || pseudoFullscreen || getFullscreenElement()) {
+        setPseudoFullscreen(false);
+        setIsFullscreen(false);
+        setCssLandscapeRotated(false);
+        orientationLockedRef.current = false;
+        void exitLandscapeFullscreen();
+      }
+
+      openSignInGate('video_5min');
+      return true;
+    },
+    [firebaseUser, isOnline, isFullscreen, pseudoFullscreen, openSignInGate]
+  );
+
   const togglePlay = useCallback(() => {
     const v = videoRef.current;
     if (!v) return;
     if (v.paused) {
+      if (enforceGuestWatchGate(v, v.currentTime)) return;
       void v.play().catch(() => {});
     } else {
       v.pause();
     }
-  }, []);
+  }, [enforceGuestWatchGate]);
 
   const triggerPlayPauseBadge = useCallback((kind: 'play' | 'pause') => {
     if (playPauseBadgeTimerRef.current !== null) {
@@ -941,6 +1305,7 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
         0,
         Math.min(effectiveDur > 0 ? effectiveDur : v.currentTime + deltaSeconds, v.currentTime + deltaSeconds)
       );
+      if (enforceGuestWatchGate(v, target)) return;
       userHasSeekedRef.current = true;
       try {
         v.currentTime = target;
@@ -966,7 +1331,7 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
         seekFeedbackTimerRef.current = null;
       }, SEEK_ACCUMULATE_WINDOW_MS);
     },
-    [duration]
+    [duration, enforceGuestWatchGate]
   );
 
   const handlePlayerSurfaceTap = useCallback(
@@ -1029,6 +1394,10 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
         isCssRotated: cssLandscapeRotated,
       });
       const clamped = Math.max(0, Math.min(duration, ratio * duration));
+      if (enforceGuestWatchGate(videoRef.current, clamped)) {
+        setIsScrubbing(false);
+        return;
+      }
       userHasSeekedRef.current = true;
       setScrubTime(clamped);
       setCurrentTime(clamped);
@@ -1040,7 +1409,7 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
         }
       }
     },
-    [duration, cssLandscapeRotated]
+    [duration, cssLandscapeRotated, enforceGuestWatchGate]
   );
 
   const showSwipeHudTemporarily = useCallback((kind: MobileSwipeZone, percent: number) => {
@@ -1345,28 +1714,28 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
       return;
     }
     const v = videoRef.current;
-    const savedTime = v ? v.currentTime : currentTime;
+    const savedTime = v && Number.isFinite(v.currentTime) ? v.currentTime : currentTime;
     const wasPlaying = v ? !v.paused : isPlaying;
+    pendingQualitySwitchRef.current = {
+      time: savedTime,
+      wasPlaying,
+      rate: playbackRate,
+    };
     setQuality(newQuality as VideoQuality);
-    window.setTimeout(() => {
-      if (videoRef.current) {
-        try {
-          videoRef.current.currentTime = savedTime;
-        } catch {
-          // ignore if not seekable yet
-        }
-        videoRef.current.playbackRate = playbackRate;
-        if (wasPlaying) void videoRef.current.play().catch(() => {});
-      }
-    }, 60);
   };
 
   const handleAudioTrackChange = (nextTrack: AudioTrack) => {
     if (nextTrack === 'dub' && !hasDubStream) return;
     if (nextTrack === resolvedAudioTrack) return;
     const v = videoRef.current;
-    const savedTime = v ? v.currentTime : currentTime;
+    const savedTime = v && Number.isFinite(v.currentTime) ? v.currentTime : currentTime;
     const wasPlaying = v ? !v.paused : isPlaying;
+
+    pendingQualitySwitchRef.current = {
+      time: savedTime,
+      wasPlaying,
+      rate: playbackRate,
+    };
 
     setAudioTrack(nextTrack);
     try {
@@ -1378,14 +1747,6 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
     if (nextTrack === 'sub' && subtitleLang === 'off') {
       setSubtitleLang('en');
     }
-
-    window.setTimeout(() => {
-      if (videoRef.current) {
-        videoRef.current.currentTime = savedTime;
-        videoRef.current.playbackRate = playbackRate;
-        if (wasPlaying) void videoRef.current.play().catch(() => {});
-      }
-    }, 60);
   };
 
   const handleSpeedChange = (speed: number) => {
@@ -1395,15 +1756,16 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
     }
   };
 
-  // Active subtitle cue
+  // Active subtitle cue (live HLS streams use real VTT cues only — never fall back to demo cues)
+  const isLiveExtractedStream = effectiveSource?.sourceType === 'unavailable' || videoLoadFailed;
   const activeSubtitleText = useMemo(() => {
     if (subtitleLang === 'off') return '';
     if (streamSubtitleText) return streamSubtitleText;
-    if (!episode) return '';
+    if (isLiveExtractedStream || !episode) return '';
     const cue = episode.subtitles.find((c) => currentTime >= c.start && currentTime <= c.end);
     if (!cue) return '';
     return cue[subtitleLang];
-  }, [episode, subtitleLang, currentTime, streamSubtitleText]);
+  }, [episode, subtitleLang, currentTime, streamSubtitleText, isLiveExtractedStream]);
 
   const navigateWithParty = useCallback(
     (targetAnimeSlug: string, targetEpisodeId: string) => {
@@ -1521,7 +1883,7 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
         });
       }
 
-      if (firebaseUser && action !== 'heartbeat') {
+      if (partyTransport === 'firestore' && firebaseUser && action !== 'heartbeat') {
         void syncWatchPartyRoomToFirestore({
           roomCode: currentParty.roomCode,
           hostUid: firebaseUser.uid,
@@ -2125,22 +2487,17 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
   // Trigger autoplay countdown cleanly when Next Episode Preview appears (during outro or on ended)
   useEffect(() => {
     if (!showNextEpisodeCard || !autoNext || autoplayCanceled || !adjacent.next || !canControlPartyPlayback) {
-      if (nextCountdown !== null) {
-        setNextCountdown(null);
-      }
+      setNextCountdown((prev) => (prev !== null ? null : prev));
       return;
     }
-    if (nextCountdown === null) {
-      setNextCountdown(episodeEnded ? 5 : 10);
-    }
+    setNextCountdown((prev) => (prev === null ? (episodeEnded ? 5 : 10) : prev));
   }, [
     showNextEpisodeCard,
     autoNext,
     autoplayCanceled,
-    adjacent.next,
+    adjacent.next?.id,
     canControlPartyPlayback,
     episodeEnded,
-    nextCountdown,
   ]);
 
   // Tick Auto-Next Countdown smoothly and transition preserving playback preferences
@@ -2283,6 +2640,10 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
 
   const offlineEpKey = buildOfflineEpisodeKey(anime.slug, episode.id, resolvedAudioTrack);
   const savedOfflineEpisode = getSavedEpisode(anime.slug, episode.id, resolvedAudioTrack);
+  const isOfflineModeRoute =
+    !isOnline || (typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('offline') === '1');
+  const isPlayingSavedOffline = Boolean(savedOfflineEpisode && isOfflineModeRoute);
+  isPlayingSavedOfflineRef.current = isPlayingSavedOffline;
   const activeOfflineDl = getActiveDownload(offlineEpKey);
 
   const handleSaveCurrentEpisodeOffline = async () => {
@@ -2311,6 +2672,10 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
   };
 
   const handleDownloadCurrentEpisode = async () => {
+    if (!firebaseUser) {
+      openSignInGate('offline_download');
+      return;
+    }
     if (isDownloadingEpisode) {
       downloadAbortRef.current?.abort();
       setIsDownloadingEpisode(false);
@@ -2389,6 +2754,32 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
           </div>
 
           <div className="flex flex-wrap items-center gap-4">
+            {/* Daily Episode Allowance Status Indicator */}
+            <button
+              type="button"
+              onClick={() => onNavigate('/profile')}
+              title={
+                isUnlimitedViewer
+                  ? 'Unlimited Daily Episodes (Verified Jaystarbliss Studios Student / Admin)'
+                  : `Daily Free Allowance: ${allowanceEvaluation.remainingCount} of ${DAILY_FREE_EPISODE_LIMIT} free episodes remaining today. Resets at 8:00 AM WAT.`
+              }
+              className="inline-flex items-center gap-1.5 p-0 bg-transparent border-0 text-xs font-mono text-slate-300 hover:text-white transition-colors cursor-pointer"
+            >
+              {isUnlimitedViewer ? (
+                <span className="text-emerald-300 font-semibold">
+                  {isVerifiedStudent ? 'Jaystarbliss Student · Unlimited' : 'Admin · Unlimited'}
+                </span>
+              ) : (
+                <span>
+                  Daily Episodes:{' '}
+                  <strong className="text-madder-300">
+                    {allowanceEvaluation.remainingCount}/{DAILY_FREE_EPISODE_LIMIT}
+                  </strong>{' '}
+                  left
+                </span>
+              )}
+            </button>
+
             <button
               type="button"
               onClick={() => {
@@ -2456,7 +2847,7 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
                   ? 'fixed inset-0 z-[100] w-screen h-[100dvh] bg-black overflow-hidden select-none'
                   : isFullscreen
                     ? 'relative w-full h-full bg-black overflow-hidden select-none'
-                    : 'relative w-full aspect-video rounded-2xl overflow-hidden bg-black border border-white/10 shadow-2xl select-none'
+                    : 'relative -mx-4 sm:mx-0 w-[calc(100%+2rem)] sm:w-full aspect-video rounded-none sm:rounded-2xl overflow-hidden bg-black border-y sm:border border-white/10 shadow-2xl select-none'
               } ${isFullscreen && isPlaying && !controlsVisible ? 'cursor-none' : ''}`}
             >
               <div
@@ -2488,7 +2879,58 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
                     : 'relative w-full h-full bg-black'
                 } touch-none`}
               >
-              {effectiveSource.sourceType === 'embed' && activeEmbedUrl ? (
+              {!allowanceEvaluation.allowed ? (
+                /* 11th Episode Blocked: Daily Free Episode Allowance Exhausted Notification */
+                <div
+                  data-player-interactive="true"
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onClick={(e) => e.stopPropagation()}
+                  className="relative w-full h-full flex flex-col items-center justify-center bg-[#090A12] p-6 sm:p-10 text-center overflow-y-auto"
+                >
+                  {(episode.thumbnail || anime.coverImage) && (
+                    <img
+                      src={episode.thumbnail || anime.coverImage}
+                      alt=""
+                      referrerPolicy="no-referrer"
+                      className="absolute inset-0 w-full h-full object-cover opacity-15 blur-md pointer-events-none"
+                    />
+                  )}
+                  <div className="relative z-10 max-w-lg space-y-4">
+                    <p className="text-xs font-mono font-semibold uppercase tracking-widest text-madder-400">
+                      Daily Free Viewing Limit Reached · {DAILY_FREE_EPISODE_LIMIT}/{DAILY_FREE_EPISODE_LIMIT} Episodes Used
+                    </p>
+                    <h2 className="font-display text-2xl sm:text-3xl font-bold text-white">
+                      You&rsquo;ve Used Your 10 Free Episodes for Today
+                    </h2>
+                    <p className="text-xs sm:text-sm text-slate-300 leading-relaxed">
+                      Your daily allowance of <strong className="text-white">10 free anime episodes</strong> resets automatically at{' '}
+                      <strong className="text-madder-300">8:00 AM West Africa Time</strong> — in{' '}
+                      <strong className="font-mono text-white">
+                        {formatTimeUntilReset(Date.now(), nextResetTimestampMs)}
+                      </strong>.
+                    </p>
+                    <p className="text-xs text-slate-400 leading-relaxed">
+                      You can still reopen and finish any of the 10 episodes you already started today, or enjoy unlimited Manga and Novel chapters while you wait. Verified Jaystarbliss Studios students receive unlimited daily episodes.
+                    </p>
+                    <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
+                      <button
+                        type="button"
+                        onClick={() => onNavigate('/profile?section=membership')}
+                        className="px-4 py-2.5 rounded-lg bg-madder-600 hover:bg-madder-500 border-0 text-xs sm:text-sm font-semibold text-white transition-colors cursor-pointer"
+                      >
+                        Become a Premium Member
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onNavigate(anime.linkedNovelSlug ? `/novel/${anime.linkedNovelSlug}` : '/manga')}
+                        className="px-4 py-2.5 rounded-lg bg-white/10 hover:bg-white/15 border border-white/15 text-xs sm:text-sm font-medium text-slate-100 transition-colors cursor-pointer"
+                      >
+                        {anime.linkedNovelSlug ? 'Read Related Novel' : 'Read Manga & Novels'}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              ) : effectiveSource.sourceType === 'embed' && activeEmbedUrl ? (
                 /* Authorized Streaming Embed */
                 <iframe
                   src={activeEmbedUrl}
@@ -2515,7 +2957,7 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
                       controlsMode="external"
                       fillContainer={isFullscreen}
                       externalVideoRef={videoRef}
-                      initialPositionSeconds={resumeTargetSeconds}
+                      initialPositionSeconds={currentTime > 1 ? currentTime : resumeTargetSeconds}
                       videoBrightness={brightness}
                       disableInternalClick
                       isAdmin={isAdmin}
@@ -2554,6 +2996,7 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
                       }}
                       onTimeUpdate={(e) => {
                         const v = e.currentTarget;
+                        if (enforceGuestWatchGate(v, v.currentTime)) return;
                         if (!isScrubbing) {
                           setCurrentTime(v.currentTime);
                         }
@@ -2568,12 +3011,13 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
                           setDuration(v.duration);
                         }
                         const floored = Math.floor(v.currentTime);
-                        if (floored > 0 && floored % 4 === 0 && floored !== lastSavedSecRef.current) {
+                        if (floored > 0 && floored % 15 === 0 && floored !== lastSavedSecRef.current) {
                           lastSavedSecRef.current = floored;
                           persistProgress(v.currentTime, v.duration || episode.durationSeconds);
                         }
                       }}
                       onPlay={(e) => {
+                        if (enforceGuestWatchGate(e.currentTarget, e.currentTarget.currentTime)) return;
                         setIsPlaying(true);
                         setEpisodeEnded(false);
                         revealControls();
@@ -2587,7 +3031,9 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
                         setControlsVisible(true);
                         persistProgress(
                           e.currentTarget.currentTime,
-                          e.currentTarget.duration || episode.durationSeconds
+                          e.currentTarget.duration || episode.durationSeconds,
+                          false,
+                          true
                         );
                         emitPartyPlayback('pause', {
                           positionSeconds: e.currentTarget.currentTime,
@@ -2595,6 +3041,7 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
                         });
                       }}
                       onSeeked={(e) => {
+                        if (enforceGuestWatchGate(e.currentTarget, e.currentTarget.currentTime)) return;
                         setCurrentTime(e.currentTarget.currentTime);
                         if (
                           resumeTargetRef.current > 1 &&
@@ -2605,6 +3052,7 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
                         persistProgress(
                           e.currentTarget.currentTime,
                           e.currentTarget.duration || episode.durationSeconds,
+                          userHasSeekedRef.current,
                           userHasSeekedRef.current
                         );
                         emitPartyPlayback('seek', {
@@ -2617,7 +3065,7 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
                         setEpisodeEnded(true);
                         setControlsVisible(true);
                         const dur = e.currentTarget.duration || episode.durationSeconds;
-                        persistProgress(dur, dur, true);
+                        persistProgress(dur, dur, true, true);
                       }}
                     />
                   ) : (
@@ -2634,6 +3082,25 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
                         v.volume = volume;
                         v.muted = isMuted;
                         v.playbackRate = playbackRate;
+
+                        // Seamless mid-playback quality or audio track switch restoration
+                        if (pendingQualitySwitchRef.current) {
+                          const pending = pendingQualitySwitchRef.current;
+                          pendingQualitySwitchRef.current = null;
+                          if (pending.time > 0.5 && (!Number.isFinite(v.duration) || pending.time < v.duration - 0.5)) {
+                            try {
+                              v.currentTime = pending.time;
+                              setCurrentTime(pending.time);
+                            } catch {
+                              // ignore
+                            }
+                          }
+                          v.playbackRate = pending.rate || playbackRate;
+                          if (pending.wasPlaying) {
+                            void v.play().catch(() => {});
+                          }
+                          return;
+                        }
 
                         if (partyStateRef.current && partyStateRef.current.episodeId === episode.id) {
                           applyRemotePlayback(partyStateRef.current, true);
@@ -2671,6 +3138,7 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
                       }}
                       onTimeUpdate={(e) => {
                         const v = e.currentTarget;
+                        if (enforceGuestWatchGate(v, v.currentTime)) return;
                         if (!isScrubbing) {
                           setCurrentTime(v.currentTime);
                         }
@@ -2684,7 +3152,7 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
                         const floored = Math.floor(v.currentTime);
                         if (
                           floored > 0 &&
-                          floored % 4 === 0 &&
+                          floored % 15 === 0 &&
                           floored !== lastSavedSecRef.current
                         ) {
                           lastSavedSecRef.current = floored;
@@ -2692,6 +3160,7 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
                         }
                       }}
                       onPlay={(e) => {
+                        if (enforceGuestWatchGate(e.currentTarget, e.currentTarget.currentTime)) return;
                         setIsPlaying(true);
                         setEpisodeEnded(false);
                         revealControls();
@@ -2705,7 +3174,9 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
                         setControlsVisible(true);
                         persistProgress(
                           e.currentTarget.currentTime,
-                          e.currentTarget.duration || episode.durationSeconds
+                          e.currentTarget.duration || episode.durationSeconds,
+                          false,
+                          true
                         );
                         emitPartyPlayback('pause', {
                           positionSeconds: e.currentTarget.currentTime,
@@ -2713,10 +3184,12 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
                         });
                       }}
                       onSeeked={(e) => {
+                        if (enforceGuestWatchGate(e.currentTarget, e.currentTarget.currentTime)) return;
                         setCurrentTime(e.currentTarget.currentTime);
                         persistProgress(
                           e.currentTarget.currentTime,
                           e.currentTarget.duration || episode.durationSeconds,
+                          userHasSeekedRef.current,
                           userHasSeekedRef.current
                         );
                         emitPartyPlayback('seek', {
@@ -2729,7 +3202,7 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
                         setEpisodeEnded(true);
                         setControlsVisible(true);
                         const dur = e.currentTarget.duration || episode.durationSeconds;
-                        persistProgress(dur, dur, true);
+                        persistProgress(dur, dur, true, true);
                       }}
                       onError={() => setVideoLoadFailed(true)}
                       className="w-full h-full object-contain bg-black cursor-pointer"
@@ -2818,10 +3291,42 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
                     </div>
                   )}
 
-                  {/* Rendered Subtitles Overlay */}
+                  {/* Rendered Subtitles Overlay (Default 2x Size + User-Configurable Size, Color & Outline/Backdrop) */}
                   {activeSubtitleText && (
-                    <div className="pointer-events-none absolute inset-x-4 sm:inset-x-6 bottom-24 sm:bottom-20 flex justify-center z-10">
-                      <p className="text-white text-xs sm:text-base font-semibold text-center max-w-2xl drop-shadow-[0_2px_6px_rgba(0,0,0,0.95)]">
+                    <div
+                      className={`pointer-events-none absolute inset-x-3 sm:inset-x-8 flex justify-center z-10 transition-all duration-200 ${
+                        controlsVisible || !isPlaying
+                          ? 'bottom-14 sm:bottom-20'
+                          : 'bottom-4 sm:bottom-8'
+                      }`}
+                    >
+                      <p
+                        className={`font-semibold text-center max-w-4xl whitespace-pre-line transition-all ${
+                          captionSize === 'sm'
+                            ? 'text-sm sm:text-base md:text-lg leading-snug'
+                            : captionSize === 'lg'
+                              ? 'text-2xl sm:text-3xl md:text-4xl leading-snug'
+                              : captionSize === 'xl'
+                                ? 'text-3xl sm:text-4xl md:text-[42px] leading-snug'
+                                : 'text-xl sm:text-2xl md:text-3xl leading-snug'
+                        } ${
+                          captionColor === 'yellow'
+                            ? 'text-yellow-300'
+                            : captionColor === 'cyan'
+                              ? 'text-sky-300'
+                              : captionColor === 'green'
+                                ? 'text-emerald-300'
+                                : 'text-white'
+                        } ${
+                          captionBackdrop === 'dim'
+                            ? 'bg-black/65 px-3.5 py-1.5 rounded-lg backdrop-blur-[2px] drop-shadow-[0_1px_3px_rgba(0,0,0,0.85)]'
+                            : captionBackdrop === 'solid'
+                              ? 'bg-black/95 px-3.5 py-1.5 rounded-lg'
+                              : captionBackdrop === 'none'
+                                ? ''
+                                : '[text-shadow:0_2px_8px_rgba(0,0,0,0.98),0_0_4px_rgba(0,0,0,0.95),-1.2px_-1.2px_0_rgba(0,0,0,0.9),1.2px_-1.2px_0_rgba(0,0,0,0.9),-1.2px_1.2px_0_rgba(0,0,0,0.9),1.2px_1.2px_0_rgba(0,0,0,0.9)]'
+                        }`}
+                      >
                         {activeSubtitleText}
                       </p>
                     </div>
@@ -3051,17 +3556,17 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
                     </div>
                   )}
 
-                  {/* Interactive Controls Bar */}
+                  {/* Interactive Controls Bar — Clean Non-Wrapping Single Row on Mobile & Desktop */}
                   <div
                     data-player-interactive="true"
                     onPointerDown={(e) => e.stopPropagation()}
                     onClick={(e) => e.stopPropagation()}
-                    className={`absolute inset-x-0 bottom-0 z-20 bg-gradient-to-t from-black/95 via-black/70 to-transparent px-3 sm:px-4 pt-10 pb-3 transition-opacity duration-300 ${
+                    className={`absolute inset-x-0 bottom-0 z-20 bg-gradient-to-t from-black/95 via-black/65 to-transparent px-2.5 sm:px-4 pt-6 sm:pt-10 pb-2 sm:pb-3 transition-opacity duration-300 ${
                       controlsVisible || !isPlaying ? 'opacity-100' : 'opacity-0 pointer-events-none'
                     }`}
                   >
                     {/* Playback Timeline */}
-                    <div className="mb-3 flex items-center gap-3">
+                    <div className="mb-1.5 sm:mb-2.5 flex items-center gap-3">
                       {cssLandscapeRotated ? (
                         <div
                           role="slider"
@@ -3116,6 +3621,10 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
                               0,
                               Math.min(raw, duration > 0 ? duration : raw)
                             );
+                            if (enforceGuestWatchGate(videoRef.current, clamped)) {
+                              setIsScrubbing(false);
+                              return;
+                            }
                             setScrubTime(clamped);
                             setCurrentTime(clamped);
                             if (videoRef.current && Number.isFinite(clamped)) {
@@ -3132,19 +3641,20 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
                           style={{
                             background: `linear-gradient(to right, #C4253B ${progressPct}%, rgba(255,255,255,0.22) ${progressPct}%)`,
                           }}
-                          className="w-full h-1.5 hover:h-2 transition-all rounded-full appearance-none cursor-pointer accent-madder-500"
+                          className="w-full h-1 sm:h-1.5 hover:h-2 transition-all rounded-full appearance-none cursor-pointer accent-madder-500"
                         />
                       )}
                     </div>
 
-                    {/* Bottom Control Row */}
-                    <div className="flex flex-wrap items-center justify-between gap-3">
-                      <div className="flex items-center gap-2.5 sm:gap-3.5">
+                    {/* Single Non-Wrapping Bottom Control Row */}
+                    <div className="flex flex-nowrap items-center justify-between gap-2">
+                      {/* Left Cluster: Play, Prev/Next (sm+), Volume, Time */}
+                      <div className="flex flex-nowrap items-center gap-1.5 sm:gap-3 min-w-0">
                         <button
                           type="button"
                           aria-label={isPlaying ? 'Pause' : 'Play'}
                           onClick={togglePlay}
-                          className="p-1 bg-transparent border-0 text-madder-400 hover:text-madder-300 inline-flex items-center justify-center transition-colors cursor-pointer"
+                          className="min-w-[36px] min-h-[36px] sm:min-w-0 sm:min-h-0 p-1 bg-transparent border-0 text-madder-400 hover:text-madder-300 inline-flex items-center justify-center transition-colors cursor-pointer shrink-0"
                         >
                           {isPlaying ? (
                             <Pause className="w-5 h-5 fill-current" />
@@ -3168,7 +3678,7 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
                             });
                             navigateWithParty(anime.slug, adjacent.previous.id);
                           }}
-                          className="p-1 bg-transparent border-0 disabled:opacity-35 text-white hover:text-madder-300 inline-flex items-center justify-center cursor-pointer"
+                          className="hidden sm:inline-flex p-1 bg-transparent border-0 disabled:opacity-35 text-white hover:text-madder-300 items-center justify-center cursor-pointer shrink-0"
                         >
                           <SkipBack className="w-4 h-4" />
                         </button>
@@ -3188,18 +3698,18 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
                             });
                             navigateWithParty(anime.slug, adjacent.next.id);
                           }}
-                          className="p-1 bg-transparent border-0 disabled:opacity-35 text-white hover:text-madder-300 inline-flex items-center justify-center cursor-pointer"
+                          className="hidden sm:inline-flex p-1 bg-transparent border-0 disabled:opacity-35 text-white hover:text-madder-300 items-center justify-center cursor-pointer shrink-0"
                         >
                           <SkipForward className="w-4 h-4" />
                         </button>
 
-                        {/* Volume */}
-                        <div className="hidden sm:flex items-center gap-2 ml-1">
+                        {/* Volume (Icon on mobile + slider on sm+) */}
+                        <div className="flex items-center gap-1.5 shrink-0">
                           <button
                             type="button"
                             aria-label={isMuted ? 'Unmute' : 'Mute'}
                             onClick={toggleMute}
-                            className="p-1 bg-transparent border-0 text-slate-200 hover:text-white inline-flex items-center justify-center cursor-pointer"
+                            className="min-w-[34px] min-h-[34px] sm:min-w-0 sm:min-h-0 p-1 bg-transparent border-0 text-slate-200 hover:text-white inline-flex items-center justify-center cursor-pointer"
                           >
                             {isMuted || volume === 0 ? (
                               <VolumeX className="w-4 h-4" />
@@ -3223,20 +3733,21 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
                                 videoRef.current.muted = val === 0;
                               }
                             }}
-                            className="w-20 h-1 accent-madder-500 cursor-pointer"
+                            className="hidden sm:block w-20 h-1 accent-madder-500 cursor-pointer"
                           />
                         </div>
 
-                        {/* Time Display */}
-                        <span className="text-xs font-mono tabular-nums text-slate-200 ml-1">
+                        {/* Compact Time Display */}
+                        <span className="text-[11px] sm:text-xs font-mono tabular-nums text-slate-200 whitespace-nowrap">
                           {formatDuration(displayedTime)} / {formatDuration(duration)}
                         </span>
                       </div>
 
-                      <div className="flex flex-wrap items-center gap-3 sm:gap-4">
-                        {/* Audio Track Selector (Japanese Sub / English Dub) */}
+                      {/* Right Cluster: Desktop inline controls + Compact Mobile CC, Settings Gear & Prominent Fullscreen */}
+                      <div className="flex flex-nowrap items-center gap-1 sm:gap-3.5 shrink-0">
+                        {/* Desktop Audio Track Selector (Japanese Sub / English Dub) */}
                         <div
-                          className="inline-flex items-center gap-2.5"
+                          className="hidden md:inline-flex items-center gap-2.5"
                           role="group"
                           aria-label="Audio track selection"
                         >
@@ -3274,12 +3785,12 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
                           </button>
                         </div>
 
-                        {/* Auto-Next Toggle */}
+                        {/* Desktop Auto-Next Toggle */}
                         <button
                           type="button"
                           aria-pressed={autoNext}
                           onClick={() => setAutoNext((v) => !v)}
-                          className={`p-0 bg-transparent border-0 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                          className={`hidden lg:inline-flex p-0 bg-transparent border-0 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
                             autoNext
                               ? 'text-madder-300'
                               : 'text-slate-300 hover:text-white'
@@ -3288,9 +3799,35 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
                           Auto-Next: {autoNext ? 'On' : 'Off'}
                         </button>
 
-                        {/* Subtitles Selector */}
-                        <div className="inline-flex items-center gap-1">
-                          <Subtitles className="w-3.5 h-3.5 text-slate-300" />
+                        {/* Captions Settings Menu (Compact CC icon on mobile, label on md+) */}
+                        <div className="relative inline-flex items-center">
+                          <button
+                            type="button"
+                            aria-label="Caption settings"
+                            aria-expanded={captionMenuOpen}
+                            onClick={() => {
+                              setCaptionMenuOpen((prev) => !prev);
+                              setPlayerSettingsMenuOpen(false);
+                            }}
+                            className={`min-w-[36px] min-h-[36px] sm:min-w-0 sm:min-h-0 inline-flex items-center justify-center gap-1.5 px-1.5 sm:px-0 py-1 sm:py-0 rounded-lg bg-transparent border-0 text-xs font-medium transition-colors cursor-pointer ${
+                              subtitleLang !== 'off' || captionMenuOpen
+                                ? 'text-white hover:text-madder-300'
+                                : 'text-slate-400 hover:text-white'
+                            }`}
+                          >
+                            <Subtitles className="w-4 h-4 sm:w-3.5 sm:h-3.5 text-slate-200" />
+                            <span className="hidden md:inline">
+                              {subtitleLang === 'off'
+                                ? 'CC: Off'
+                                : subtitleLang === 'en'
+                                  ? 'English'
+                                  : subtitleLang === 'ja'
+                                    ? '日本語'
+                                    : 'Español'}
+                            </span>
+                          </button>
+
+                          {/* Hidden select preserved for screen-reader & keyboard compatibility */}
                           <label htmlFor="player-subtitles" className="sr-only">
                             Subtitles
                           </label>
@@ -3298,16 +3835,333 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
                             id="player-subtitles"
                             value={subtitleLang}
                             onChange={(e) => setSubtitleLang(e.target.value as SubtitleLang)}
-                            className="bg-transparent border-0 p-0 text-xs text-white focus:outline-none cursor-pointer"
+                            className="sr-only"
                           >
-                            <option value="off" className="bg-[#11121B]">Off</option>
-                            <option value="en" className="bg-[#11121B]">English</option>
-                            <option value="ja" className="bg-[#11121B]">日本語</option>
-                            <option value="es" className="bg-[#11121B]">Español</option>
+                            <option value="off">Off</option>
+                            <option value="en">English</option>
+                            <option value="ja">日本語</option>
+                            <option value="es">Español</option>
                           </select>
+
+                          {captionMenuOpen && (
+                            <div
+                              data-player-interactive="true"
+                              onPointerDown={(e) => e.stopPropagation()}
+                              onClick={(e) => e.stopPropagation()}
+                              className="absolute right-[-72px] sm:right-0 bottom-10 sm:bottom-8 z-40 w-[min(90vw,330px)] max-h-[60vh] overflow-y-auto rounded-xl border border-white/15 bg-[#0D0E16]/95 p-3.5 text-xs text-slate-200 shadow-2xl backdrop-blur-md space-y-3"
+                            >
+                              <div className="flex items-center justify-between border-b border-white/10 pb-2">
+                                <span className="font-semibold text-white">Caption Settings</span>
+                                <button
+                                  type="button"
+                                  aria-label="Close caption settings"
+                                  onClick={() => setCaptionMenuOpen(false)}
+                                  className="p-0.5 rounded bg-transparent border-0 text-slate-400 hover:text-white cursor-pointer"
+                                >
+                                  <X className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+
+                              {/* Side-by-side Language & Size columns */}
+                              <div className="grid grid-cols-2 gap-3">
+                                {/* Language Column */}
+                                <div className="space-y-1">
+                                  <p className="text-[10px] font-mono uppercase tracking-wider text-slate-400">
+                                    Language
+                                  </p>
+                                  {(
+                                    [
+                                      { id: 'off', label: 'Off' },
+                                      { id: 'en', label: 'English' },
+                                      { id: 'ja', label: '日本語' },
+                                      { id: 'es', label: 'Español' },
+                                    ] as const
+                                  ).map((opt) => (
+                                    <button
+                                      key={opt.id}
+                                      type="button"
+                                      onClick={() => setSubtitleLang(opt.id)}
+                                      className={`w-full flex items-center justify-between px-2 py-1.5 rounded-lg border-0 text-left text-xs transition-colors cursor-pointer ${
+                                        subtitleLang === opt.id
+                                          ? 'bg-madder-600/25 text-madder-300 font-semibold'
+                                          : 'bg-white/[0.03] hover:bg-white/[0.08] text-slate-200'
+                                      }`}
+                                    >
+                                      <span>{opt.label}</span>
+                                      {subtitleLang === opt.id && (
+                                        <Check className="w-3.5 h-3.5 text-madder-400 shrink-0" />
+                                      )}
+                                    </button>
+                                  ))}
+                                </div>
+
+                                {/* Size Column */}
+                                <div className="space-y-1">
+                                  <p className="text-[10px] font-mono uppercase tracking-wider text-slate-400">
+                                    Caption Size
+                                  </p>
+                                  {(
+                                    [
+                                      { id: 'sm', label: 'Small (1x)' },
+                                      { id: 'md', label: 'Default (2x)' },
+                                      { id: 'lg', label: 'Large (2.5x)' },
+                                      { id: 'xl', label: 'Extra Large (3x)' },
+                                    ] as const
+                                  ).map((opt) => (
+                                    <button
+                                      key={opt.id}
+                                      type="button"
+                                      onClick={() => {
+                                        setCaptionSize(opt.id);
+                                        try {
+                                          localStorage.setItem('twintails_caption_size', opt.id);
+                                        } catch {
+                                          // ignore
+                                        }
+                                      }}
+                                      className={`w-full flex items-center justify-between px-2 py-1.5 rounded-lg border-0 text-left text-xs transition-colors cursor-pointer ${
+                                        captionSize === opt.id
+                                          ? 'bg-madder-600/25 text-madder-300 font-semibold'
+                                          : 'bg-white/[0.03] hover:bg-white/[0.08] text-slate-200'
+                                      }`}
+                                    >
+                                      <span>{opt.label}</span>
+                                      {captionSize === opt.id && (
+                                        <Check className="w-3.5 h-3.5 text-madder-400 shrink-0" />
+                                      )}
+                                    </button>
+                                  ))}
+                                </div>
+                              </div>
+
+                              {/* Text Color Selector */}
+                              <div className="space-y-1.5 pt-1 border-t border-white/10">
+                                <p className="text-[10px] font-mono uppercase tracking-wider text-slate-400">
+                                  Caption Color
+                                </p>
+                                <div className="grid grid-cols-4 gap-1.5">
+                                  {(
+                                    [
+                                      { id: 'white', label: 'White', dot: 'bg-white' },
+                                      { id: 'yellow', label: 'Yellow', dot: 'bg-yellow-300' },
+                                      { id: 'cyan', label: 'Cyan', dot: 'bg-sky-300' },
+                                      { id: 'green', label: 'Green', dot: 'bg-emerald-300' },
+                                    ] as const
+                                  ).map((opt) => (
+                                    <button
+                                      key={opt.id}
+                                      type="button"
+                                      onClick={() => {
+                                        setCaptionColor(opt.id);
+                                        try {
+                                          localStorage.setItem('twintails_caption_color', opt.id);
+                                        } catch {
+                                          // ignore
+                                        }
+                                      }}
+                                      className={`inline-flex items-center justify-center gap-1.5 px-2 py-1.5 rounded-lg border text-[11px] transition-colors cursor-pointer ${
+                                        captionColor === opt.id
+                                          ? 'border-madder-400 bg-madder-600/20 text-white font-semibold'
+                                          : 'border-white/10 bg-white/[0.03] hover:bg-white/[0.08] text-slate-300'
+                                      }`}
+                                    >
+                                      <span className={`w-2 h-2 rounded-full ${opt.dot}`} />
+                                      <span>{opt.label}</span>
+                                    </button>
+                                  ))}
+                                </div>
+                              </div>
+
+                              {/* Background / Outline Style Selector */}
+                              <div className="space-y-1.5 pt-1 border-t border-white/10">
+                                <p className="text-[10px] font-mono uppercase tracking-wider text-slate-400">
+                                  Background &amp; Outline
+                                </p>
+                                <div className="grid grid-cols-2 gap-1.5">
+                                  {(
+                                    [
+                                      { id: 'outline', label: 'Faint Outline (Default)' },
+                                      { id: 'dim', label: 'Dim Background' },
+                                      { id: 'solid', label: 'Solid Black Box' },
+                                      { id: 'none', label: 'No Outline / Box' },
+                                    ] as const
+                                  ).map((opt) => (
+                                    <button
+                                      key={opt.id}
+                                      type="button"
+                                      onClick={() => {
+                                        setCaptionBackdrop(opt.id);
+                                        try {
+                                          localStorage.setItem(
+                                            'twintails_caption_backdrop',
+                                            opt.id
+                                          );
+                                        } catch {
+                                          // ignore
+                                        }
+                                      }}
+                                      className={`px-2.5 py-1.5 rounded-lg border text-[11px] text-center transition-colors cursor-pointer ${
+                                        captionBackdrop === opt.id
+                                          ? 'border-madder-400 bg-madder-600/20 text-white font-semibold'
+                                          : 'border-white/10 bg-white/[0.03] hover:bg-white/[0.08] text-slate-300'
+                                      }`}
+                                    >
+                                      {opt.label}
+                                    </button>
+                                  ))}
+                                </div>
+                              </div>
+                            </div>
+                          )}
                         </div>
 
-                        {/* Playback Speed */}
+                        {/* Mobile Settings Gear Popover (Quality, Speed, Audio Track, Auto-Next) */}
+                        <div className="relative md:hidden inline-flex items-center">
+                          <button
+                            type="button"
+                            aria-label="Player settings"
+                            aria-expanded={playerSettingsMenuOpen}
+                            onClick={() => {
+                              setPlayerSettingsMenuOpen((prev) => !prev);
+                              setCaptionMenuOpen(false);
+                            }}
+                            className={`min-w-[36px] min-h-[36px] p-1.5 rounded-lg bg-transparent border-0 inline-flex items-center justify-center transition-colors cursor-pointer ${
+                              playerSettingsMenuOpen
+                                ? 'text-madder-400'
+                                : 'text-slate-200 hover:text-white'
+                            }`}
+                          >
+                            <Settings className="w-4 h-4" />
+                          </button>
+
+                          {playerSettingsMenuOpen && (
+                            <div
+                              data-player-interactive="true"
+                              onPointerDown={(e) => e.stopPropagation()}
+                              onClick={(e) => e.stopPropagation()}
+                              className="absolute right-[-36px] bottom-10 z-40 w-[min(86vw,270px)] max-h-[60vh] overflow-y-auto rounded-xl border border-white/15 bg-[#0D0E16]/95 p-3.5 text-xs text-slate-200 shadow-2xl backdrop-blur-md space-y-3"
+                            >
+                              <div className="flex items-center justify-between border-b border-white/10 pb-2">
+                                <span className="font-semibold text-white">Playback Settings</span>
+                                <button
+                                  type="button"
+                                  aria-label="Close playback settings"
+                                  onClick={() => setPlayerSettingsMenuOpen(false)}
+                                  className="p-0.5 rounded bg-transparent border-0 text-slate-400 hover:text-white cursor-pointer"
+                                >
+                                  <X className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+
+                              {/* Quality */}
+                              <div className="space-y-1.5">
+                                <p className="text-[10px] font-mono uppercase tracking-wider text-slate-400">
+                                  Quality
+                                </p>
+                                <div className="flex flex-wrap gap-1.5">
+                                  {(isLiveExtractedStream
+                                    ? ['auto', ...streamQualityOptions.map((o) => o.label)]
+                                    : availableMp4Qualities.length > 1
+                                      ? ['auto', ...availableMp4Qualities]
+                                      : availableMp4Qualities.length > 0
+                                        ? availableMp4Qualities
+                                        : ['auto']
+                                  ).map((qOpt) => {
+                                    const currentVal = isLiveExtractedStream
+                                      ? streamQuality
+                                      : quality;
+                                    const active = currentVal === qOpt;
+                                    return (
+                                      <button
+                                        key={qOpt}
+                                        type="button"
+                                        onClick={() => handleQualityChange(qOpt)}
+                                        className={`px-2.5 py-1 rounded-lg border text-[11px] font-mono cursor-pointer ${
+                                          active
+                                            ? 'border-madder-500 bg-madder-600/25 text-white font-semibold'
+                                            : 'border-white/10 bg-white/[0.04] text-slate-300'
+                                        }`}
+                                      >
+                                        {qOpt === 'auto' ? 'Auto' : qOpt}
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              </div>
+
+                              {/* Speed */}
+                              <div className="space-y-1.5 pt-1 border-t border-white/10">
+                                <p className="text-[10px] font-mono uppercase tracking-wider text-slate-400">
+                                  Playback Speed
+                                </p>
+                                <div className="grid grid-cols-3 gap-1.5">
+                                  {[0.5, 0.75, 1, 1.25, 1.5, 2].map((spd) => (
+                                    <button
+                                      key={spd}
+                                      type="button"
+                                      onClick={() => {
+                                        handleSpeedChange(spd);
+                                        emitPartyPlayback('rate', { playbackRate: spd });
+                                      }}
+                                      className={`py-1 rounded-lg border text-[11px] font-mono cursor-pointer ${
+                                        playbackRate === spd
+                                          ? 'border-madder-500 bg-madder-600/25 text-white font-semibold'
+                                          : 'border-white/10 bg-white/[0.04] text-slate-300'
+                                      }`}
+                                    >
+                                      {spd === 1 ? '1.0x' : `${spd}x`}
+                                    </button>
+                                  ))}
+                                </div>
+                              </div>
+
+                              {/* Audio & Auto-Next */}
+                              <div className="flex items-center justify-between pt-2 border-t border-white/10 gap-2">
+                                <div className="flex items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => handleAudioTrackChange('sub')}
+                                    className={`px-2 py-1 rounded-lg border text-[11px] font-semibold cursor-pointer ${
+                                      resolvedAudioTrack === 'sub'
+                                        ? 'border-madder-500 bg-madder-600/25 text-white'
+                                        : 'border-white/10 bg-white/[0.04] text-slate-300'
+                                    }`}
+                                  >
+                                    JP Sub
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={!hasDubStream}
+                                    onClick={() => handleAudioTrackChange('dub')}
+                                    className={`px-2 py-1 rounded-lg border text-[11px] font-semibold ${
+                                      resolvedAudioTrack === 'dub'
+                                        ? 'border-sky-400 bg-sky-500/25 text-white cursor-pointer'
+                                        : hasDubStream
+                                          ? 'border-white/10 bg-white/[0.04] text-slate-300 cursor-pointer'
+                                          : 'border-white/5 text-slate-500 cursor-not-allowed'
+                                    }`}
+                                  >
+                                    EN Dub
+                                  </button>
+                                </div>
+
+                                <button
+                                  type="button"
+                                  onClick={() => setAutoNext((v) => !v)}
+                                  className={`px-2 py-1 rounded-lg border text-[11px] font-semibold cursor-pointer ${
+                                    autoNext
+                                      ? 'border-madder-500 bg-madder-600/25 text-madder-200'
+                                      : 'border-white/10 bg-white/[0.04] text-slate-400'
+                                  }`}
+                                >
+                                  Auto-Next: {autoNext ? 'On' : 'Off'}
+                                </button>
+                              </div>
+                            </div>
+                          )}
+                        </div>
+
+                        {/* Desktop Playback Speed */}
                         <label htmlFor="player-speed" className="sr-only">
                           Playback Speed
                         </label>
@@ -3319,7 +4173,7 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
                             handleSpeedChange(spd);
                             emitPartyPlayback('rate', { playbackRate: spd });
                           }}
-                          className="bg-transparent border-0 p-0 text-xs font-mono tabular-nums text-white focus:outline-none cursor-pointer"
+                          className="hidden md:inline-block bg-transparent border-0 p-0 text-xs font-mono tabular-nums text-white focus:outline-none cursor-pointer"
                         >
                           <option value={0.5} className="bg-[#11121B]">0.5x</option>
                           <option value={0.75} className="bg-[#11121B]">0.75x</option>
@@ -3329,8 +4183,8 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
                           <option value={2} className="bg-[#11121B]">2.0x</option>
                         </select>
 
-                        {/* Quality Selector */}
-                        <div className="inline-flex items-center gap-1">
+                        {/* Desktop Quality Selector */}
+                        <div className="hidden md:inline-flex items-center gap-1">
                           <Settings className="w-3.5 h-3.5 text-slate-300" />
                           <label htmlFor="player-quality" className="sr-only">
                             Video Quality
@@ -3343,35 +4197,41 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
                               className="bg-transparent border-0 p-0 text-xs font-mono text-white focus:outline-none cursor-pointer"
                             >
                               <option value="auto" className="bg-[#11121B]">Auto</option>
-                              {(streamQualityOptions.length > 0
-                                ? streamQualityOptions.map((o) => o.label)
-                                : ['1080p', '720p', '480p', '360p']
-                              ).map((label) => (
-                                <option key={label} value={label} className="bg-[#11121B]">
-                                  {label}
+                              {streamQualityOptions.map((o) => (
+                                <option key={o.label} value={o.label} className="bg-[#11121B]">
+                                  {o.label}
                                 </option>
                               ))}
                             </select>
                           ) : (
                             <select
                               id="player-quality"
-                              value={quality}
+                              value={
+                                quality === 'auto' || availableMp4Qualities.includes(quality as any)
+                                  ? quality
+                                  : availableMp4Qualities[0] || 'auto'
+                              }
                               onChange={(e) => handleQualityChange(e.target.value)}
                               className="bg-transparent border-0 p-0 text-xs font-mono text-white focus:outline-none cursor-pointer"
                             >
-                              <option value="1080p" className="bg-[#11121B]">1080p</option>
-                              <option value="720p" className="bg-[#11121B]">720p</option>
-                              <option value="480p" className="bg-[#11121B]">480p</option>
+                              {availableMp4Qualities.length > 1 && (
+                                <option value="auto" className="bg-[#11121B]">Auto</option>
+                              )}
+                              {availableMp4Qualities.map((label) => (
+                                <option key={label} value={label} className="bg-[#11121B]">
+                                  {label}
+                                </option>
+                              ))}
                             </select>
                           )}
                         </div>
 
-                        {/* Fullscreen */}
+                        {/* Unmistakable, Easy-to-Tap Fullscreen Button pinned to far right */}
                         <button
                           type="button"
                           aria-label={isFullscreen ? 'Exit fullscreen' : 'Enter fullscreen'}
                           onClick={toggleFullscreen}
-                          className="p-1 bg-transparent border-0 text-white hover:text-madder-300 inline-flex items-center justify-center cursor-pointer"
+                          className="min-w-[36px] min-h-[36px] sm:min-w-0 sm:min-h-0 p-1.5 sm:p-1 rounded-lg bg-white/10 sm:bg-transparent hover:bg-white/20 border-0 text-white hover:text-madder-300 inline-flex items-center justify-center transition-colors cursor-pointer shrink-0"
                         >
                           {isFullscreen ? (
                             <Minimize className="w-4 h-4" />
@@ -3814,7 +4674,7 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
 
             {adminSourceForm.sourceType === 'mp4' && (
               <>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                   <div>
                     <label htmlFor="admin-url-1080" className="block text-xs text-slate-400 mb-1">
                       JP Sub 1080p MP4 URL
@@ -3839,6 +4699,50 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
                       value={adminSourceForm.url720p}
                       onChange={(e) =>
                         setAdminSourceForm((prev) => ({ ...prev, url720p: e.target.value }))
+                      }
+                      className="w-full px-0 py-2 rounded-none bg-transparent border-0 border-b border-white/15 text-sm text-white focus:outline-none focus:border-madder-500"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="admin-url-480" className="block text-xs text-slate-400 mb-1">
+                      JP Sub 480p MP4 URL
+                    </label>
+                    <input
+                      id="admin-url-480"
+                      type="text"
+                      value={adminSourceForm.url480p}
+                      onChange={(e) =>
+                        setAdminSourceForm((prev) => ({ ...prev, url480p: e.target.value }))
+                      }
+                      className="w-full px-0 py-2 rounded-none bg-transparent border-0 border-b border-white/15 text-sm text-white focus:outline-none focus:border-madder-500"
+                    />
+                  </div>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label htmlFor="admin-url-360" className="block text-xs text-slate-400 mb-1">
+                      JP Sub 360p MP4 URL (optional)
+                    </label>
+                    <input
+                      id="admin-url-360"
+                      type="text"
+                      value={adminSourceForm.url360p || ''}
+                      onChange={(e) =>
+                        setAdminSourceForm((prev) => ({ ...prev, url360p: e.target.value }))
+                      }
+                      className="w-full px-0 py-2 rounded-none bg-transparent border-0 border-b border-white/15 text-sm text-white focus:outline-none focus:border-madder-500"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="admin-url-240" className="block text-xs text-slate-400 mb-1">
+                      JP Sub 240p MP4 URL (optional)
+                    </label>
+                    <input
+                      id="admin-url-240"
+                      type="text"
+                      value={adminSourceForm.url240p || ''}
+                      onChange={(e) =>
+                        setAdminSourceForm((prev) => ({ ...prev, url240p: e.target.value }))
                       }
                       className="w-full px-0 py-2 rounded-none bg-transparent border-0 border-b border-white/15 text-sm text-white focus:outline-none focus:border-madder-500"
                     />

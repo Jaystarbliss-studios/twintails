@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import { useManga } from '../context/MangaContext';
 import { MangaPosterCard } from '../components/MangaPosterCard';
+import { MediaCategorySwitcher } from '../components/MediaCategorySwitcher';
 import { MANGA_GENRES } from '../data/mangaCatalog';
 import type { Manga, MangaBrowseFilters, MangaDemographic, MangaPublicationStatus } from '../types/manga';
 import {
@@ -290,6 +291,14 @@ export function MangaHomePage({ onNavigate }: MangaHomePageProps) {
 
       {/* Main Container */}
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-8 space-y-8">
+        {/* Unified Content Switcher: Anime · Manga · Novels */}
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <MediaCategorySwitcher active="manga" onNavigate={onNavigate} />
+          <span className="text-xs font-medium text-slate-400">
+            Unified TwinTails Library · Switch between Anime, Manga &amp; Novels
+          </span>
+        </div>
+
         {/* Section Heading & Filter Bar */}
         <div className="space-y-4">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">

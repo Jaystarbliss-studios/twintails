@@ -5,6 +5,9 @@ import {
   getDocFromServer,
   getFirestore,
   initializeFirestore,
+  memoryLocalCache,
+  persistentLocalCache,
+  persistentMultipleTabManager,
   setLogLevel,
   type Firestore,
 } from 'firebase/firestore';
@@ -41,13 +44,27 @@ function createFirestoreInstance(): Firestore {
     return initializeFirestore(
       app,
       {
-        experimentalForceLongPolling: true,
+        localCache: persistentLocalCache({
+          tabManager: persistentMultipleTabManager(),
+        }),
+        experimentalAutoDetectLongPolling: true,
       },
       firebaseConfig.firestoreDatabaseId
     );
   } catch {
-    // CRITICAL: Always pass firestoreDatabaseId from config
-    return getFirestore(app, firebaseConfig.firestoreDatabaseId);
+    try {
+      return initializeFirestore(
+        app,
+        {
+          localCache: memoryLocalCache(),
+          experimentalAutoDetectLongPolling: true,
+        },
+        firebaseConfig.firestoreDatabaseId
+      );
+    } catch {
+      // CRITICAL: Always pass firestoreDatabaseId from config
+      return getFirestore(app, firebaseConfig.firestoreDatabaseId);
+    }
   }
 }
 
@@ -184,10 +201,42 @@ export function handleFirestoreError(
   throw new Error(JSON.stringify(errInfo));
 }
 
+const CONN_CHECK_STORAGE_KEY = 'twintails_fs_conn_checked_at';
+const CONN_CHECK_TTL_MS = 30 * 60 * 1000;
+
 async function testConnection() {
   if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+  const cacheScope = `${firebaseConfig.projectId}:${firebaseConfig.firestoreDatabaseId}`;
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      const raw = sessionStorage.getItem(CONN_CHECK_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as { scope?: string; checkedAt?: number };
+        if (
+          parsed.scope === cacheScope &&
+          typeof parsed.checkedAt === 'number' &&
+          Date.now() - parsed.checkedAt < CONN_CHECK_TTL_MS
+        ) {
+          return;
+        }
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
+    try {
+      if (typeof sessionStorage !== 'undefined') {
+        sessionStorage.setItem(
+          CONN_CHECK_STORAGE_KEY,
+          JSON.stringify({ scope: cacheScope, checkedAt: Date.now() })
+        );
+      }
+    } catch {
+      // ignore storage errors
+    }
   } catch (error) {
     if (
       error instanceof Error &&

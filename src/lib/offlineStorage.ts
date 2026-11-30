@@ -1,10 +1,13 @@
 import Hls from 'hls.js';
 import type { StreamApiResponse } from '../components/VideoPlayer';
 import type { Manga, MangaChapter, MangaPage } from '../types/manga';
+import type { LightNovel } from '../types/novel';
+import type { NovelChapterMeta } from '../lib/novels/types';
 import {
   buildMangaPageStorageKey,
   buildOfflineChapterKey,
   buildOfflineEpisodeKey,
+  buildOfflineNovelChapterKey,
   buildSegmentStorageKey,
   isMasterHlsPlaylist,
   parseIdbMediaUri,
@@ -14,12 +17,13 @@ import {
 } from '../utils/offlineManifestLogic';
 
 const DB_NAME = 'twintails_offline_v1';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 
 const STORE_EPISODES = 'episodes';
 const STORE_VIDEO_SEGMENTS = 'videoSegments';
 const STORE_MANGA_CHAPTERS = 'mangaChapters';
 const STORE_MANGA_PAGES = 'mangaPages';
+const STORE_NOVEL_CHAPTERS = 'novelChapters';
 
 export interface OfflineSubtitleTrack {
   lang: string;
@@ -80,11 +84,35 @@ interface StoredMangaPage {
   mimeType: string;
 }
 
+export interface OfflineNovelChapterRecord {
+  id: string;
+  novelId: string;
+  novelSlug: string;
+  novelTitle: string;
+  coverUrl: string;
+  author: string;
+  chapterId: string;
+  chapterNumber: number;
+  chapterTitle: string;
+  paragraphs: string[];
+  contentText: string;
+  wordCount: number;
+  readingTimeMinutes: number;
+  sourceId: string;
+  sourceName: string;
+  chapterUrl: string;
+  totalBytes: number;
+  downloadedAt: number;
+  status: 'complete';
+}
+
 export interface OfflineStorageSummary {
   episodeCount: number;
   mangaChapterCount: number;
+  novelChapterCount: number;
   episodeBytes: number;
   mangaBytes: number;
+  novelBytes: number;
   totalOfflineBytes: number;
   browserUsageBytes: number | null;
   browserQuotaBytes: number | null;
@@ -124,6 +152,11 @@ function openOfflineDb(): Promise<IDBDatabase> {
       if (!db.objectStoreNames.contains(STORE_MANGA_PAGES)) {
         const pageStore = db.createObjectStore(STORE_MANGA_PAGES, { keyPath: 'key' });
         pageStore.createIndex('by_chapterKey', 'chapterKey', { unique: false });
+      }
+      if (!db.objectStoreNames.contains(STORE_NOVEL_CHAPTERS)) {
+        const novelStore = db.createObjectStore(STORE_NOVEL_CHAPTERS, { keyPath: 'id' });
+        novelStore.createIndex('by_novel', 'novelSlug', { unique: false });
+        novelStore.createIndex('by_downloadedAt', 'downloadedAt', { unique: false });
       }
     };
 
@@ -316,28 +349,80 @@ export async function deleteOfflineMangaChapter(chapterKey: string): Promise<voi
   await txDone(tx);
 }
 
+export async function getOfflineNovelChapter(
+  novelSlug: string,
+  chapterId: string
+): Promise<OfflineNovelChapterRecord | null> {
+  if (!isIndexedDBAvailable()) return null;
+  const db = await openOfflineDb();
+  const tx = db.transaction(STORE_NOVEL_CHAPTERS, 'readonly');
+  const key = buildOfflineNovelChapterKey(novelSlug, chapterId);
+  const record = await reqToPromise(tx.objectStore(STORE_NOVEL_CHAPTERS).get(key));
+  return (record as OfflineNovelChapterRecord) || null;
+}
+
+export async function listOfflineNovelChapters(): Promise<OfflineNovelChapterRecord[]> {
+  if (!isIndexedDBAvailable()) return [];
+  const db = await openOfflineDb();
+  const tx = db.transaction(STORE_NOVEL_CHAPTERS, 'readonly');
+  const all = (await reqToPromise(
+    tx.objectStore(STORE_NOVEL_CHAPTERS).getAll()
+  )) as OfflineNovelChapterRecord[];
+  return all.sort((a, b) => b.downloadedAt - a.downloadedAt);
+}
+
+export async function deleteOfflineNovelChapter(novelChapterKey: string): Promise<void> {
+  if (!isIndexedDBAvailable()) return;
+  const db = await openOfflineDb();
+  const tx = db.transaction(STORE_NOVEL_CHAPTERS, 'readwrite');
+  tx.objectStore(STORE_NOVEL_CHAPTERS).delete(novelChapterKey);
+  await txDone(tx);
+}
+
+export async function deleteOfflineNovelBook(novelSlug: string): Promise<void> {
+  if (!isIndexedDBAvailable()) return;
+  const db = await openOfflineDb();
+  const tx = db.transaction(STORE_NOVEL_CHAPTERS, 'readwrite');
+  const index = tx.objectStore(STORE_NOVEL_CHAPTERS).index('by_novel');
+  const keys = await reqToPromise(index.getAllKeys(IDBKeyRange.only(novelSlug)));
+  const store = tx.objectStore(STORE_NOVEL_CHAPTERS);
+  for (const key of keys) {
+    store.delete(key);
+  }
+  await txDone(tx);
+}
+
 export async function clearAllOfflineMedia(): Promise<void> {
   if (!isIndexedDBAvailable()) return;
   const db = await openOfflineDb();
   const tx = db.transaction(
-    [STORE_EPISODES, STORE_VIDEO_SEGMENTS, STORE_MANGA_CHAPTERS, STORE_MANGA_PAGES],
+    [
+      STORE_EPISODES,
+      STORE_VIDEO_SEGMENTS,
+      STORE_MANGA_CHAPTERS,
+      STORE_MANGA_PAGES,
+      STORE_NOVEL_CHAPTERS,
+    ],
     'readwrite'
   );
   tx.objectStore(STORE_EPISODES).clear();
   tx.objectStore(STORE_VIDEO_SEGMENTS).clear();
   tx.objectStore(STORE_MANGA_CHAPTERS).clear();
   tx.objectStore(STORE_MANGA_PAGES).clear();
+  tx.objectStore(STORE_NOVEL_CHAPTERS).clear();
   await txDone(tx);
 }
 
 export async function getOfflineStorageSummary(): Promise<OfflineStorageSummary> {
-  const [episodes, chapters] = await Promise.all([
+  const [episodes, chapters, novelChapters] = await Promise.all([
     listOfflineEpisodes(),
     listOfflineMangaChapters(),
+    listOfflineNovelChapters(),
   ]);
 
   const episodeBytes = episodes.reduce((acc, e) => acc + (e.totalBytes || 0), 0);
   const mangaBytes = chapters.reduce((acc, c) => acc + (c.totalBytes || 0), 0);
+  const novelBytes = novelChapters.reduce((acc, n) => acc + (n.totalBytes || 0), 0);
 
   let browserUsageBytes: number | null = null;
   let browserQuotaBytes: number | null = null;
@@ -354,9 +439,11 @@ export async function getOfflineStorageSummary(): Promise<OfflineStorageSummary>
   return {
     episodeCount: episodes.length,
     mangaChapterCount: chapters.length,
+    novelChapterCount: novelChapters.length,
     episodeBytes,
     mangaBytes,
-    totalOfflineBytes: episodeBytes + mangaBytes,
+    novelBytes,
+    totalOfflineBytes: episodeBytes + mangaBytes + novelBytes,
     browserUsageBytes,
     browserQuotaBytes,
   };
@@ -816,6 +903,77 @@ export async function downloadMangaChapterForOffline(
     await deletePagesByChapterKey(chapterKey).catch(() => {});
     throw err;
   }
+}
+
+export interface SaveOfflineNovelChapterParams {
+  novel: LightNovel;
+  chapter: NovelChapterMeta;
+  sourceId?: string;
+  signal?: AbortSignal;
+}
+
+/**
+ * Fetches a real scraped novel chapter from /api/novels/read and saves it into
+ * browser-local IndexedDB for 100% offline reading inside TwinTails. Zero mock data.
+ */
+export async function downloadNovelChapterForOffline(
+  params: SaveOfflineNovelChapterParams
+): Promise<OfflineNovelChapterRecord> {
+  const { novel, chapter, sourceId, signal } = params;
+  await requestPersistentStorage();
+
+  const resolvedSource = chapter.sourceId || sourceId || '';
+  const qs = new URLSearchParams({ url: chapter.url });
+  if (resolvedSource) qs.set('source', resolvedSource);
+
+  const res = await fetch(`/api/novels/read?${qs.toString()}`, { signal });
+  const data = (await res.json()) as {
+    title?: string;
+    paragraphs?: string[];
+    contentText?: string;
+    wordCount?: number;
+    readingTimeMinutes?: number;
+    sourceId?: string;
+    sourceUsed?: string;
+    sourceName?: string;
+    chapterUrl?: string;
+    error?: string;
+  };
+
+  if (!res.ok || !Array.isArray(data.paragraphs) || data.paragraphs.length === 0) {
+    throw new Error(data.error || `Chapter ${chapter.number} is unavailable from external sources.`);
+  }
+
+  const contentText = data.contentText || data.paragraphs.join('\n\n');
+  const totalBytes = new Blob([contentText]).size;
+  const record: OfflineNovelChapterRecord = {
+    id: buildOfflineNovelChapterKey(novel.slug, chapter.id),
+    novelId: novel.id,
+    novelSlug: novel.slug,
+    novelTitle: novel.title,
+    coverUrl: novel.coverUrl || '',
+    author: novel.author || '',
+    chapterId: chapter.id,
+    chapterNumber: chapter.number,
+    chapterTitle: data.title || chapter.title,
+    paragraphs: data.paragraphs,
+    contentText,
+    wordCount: data.wordCount || contentText.split(/\s+/).filter(Boolean).length,
+    readingTimeMinutes: data.readingTimeMinutes || Math.max(1, Math.round((data.wordCount || 400) / 220)),
+    sourceId: data.sourceId || data.sourceUsed || resolvedSource,
+    sourceName: data.sourceName || resolvedSource || 'External Source',
+    chapterUrl: data.chapterUrl || chapter.url,
+    totalBytes,
+    downloadedAt: Date.now(),
+    status: 'complete',
+  };
+
+  const db = await openOfflineDb();
+  const tx = db.transaction(STORE_NOVEL_CHAPTERS, 'readwrite');
+  tx.objectStore(STORE_NOVEL_CHAPTERS).put(record);
+  await txDone(tx);
+
+  return record;
 }
 
 /**

@@ -32,6 +32,7 @@ import {
   shouldUseCssLandscapeRotation,
   unlockScreenOrientation,
 } from '../utils/fullscreenLandscape';
+import { mapHlsLevelsToQualityOptions } from '../utils/videoQualityLogic';
 
 export interface VideoSourceOption {
   url: string;
@@ -98,11 +99,48 @@ export interface VideoPlayerProps {
   onEnded?: (e: React.SyntheticEvent<HTMLVideoElement>) => void;
 }
 
-const TARGET_QUALITY_HEIGHTS = [1080, 720, 480, 360] as const;
+function buildProxiedUrl(
+  targetUrl: string,
+  referer?: string,
+  preferredAudio?: 'sub' | 'dub'
+): string {
+  let base = `/api/proxy?url=${encodeURIComponent(targetUrl)}`;
+  if (referer) {
+    base += `&referer=${encodeURIComponent(referer)}`;
+  }
+  if (preferredAudio === 'sub' || preferredAudio === 'dub') {
+    base += `&audio=${preferredAudio}`;
+  }
+  return base;
+}
 
-function buildProxiedUrl(targetUrl: string, referer?: string): string {
-  const base = `/api/proxy?url=${encodeURIComponent(targetUrl)}`;
-  return referer ? `${base}&referer=${encodeURIComponent(referer)}` : base;
+function selectHlsAudioTrack(hls: Hls, wantedAudio: 'sub' | 'dub'): void {
+  const tracks = hls.audioTracks;
+  if (!Array.isArray(tracks) || tracks.length <= 1) return;
+  const matchIndex = tracks.findIndex((t) => {
+    const lang = String(t.lang || '').toLowerCase().trim();
+    const name = String(t.name || '').toLowerCase().trim();
+    if (wantedAudio === 'dub') {
+      return (
+        lang === 'en' ||
+        lang === 'eng' ||
+        lang.startsWith('en-') ||
+        name.includes('english') ||
+        name === 'eng' ||
+        name.includes('dub')
+      );
+    }
+    return (
+      lang === 'ja' ||
+      lang === 'jpn' ||
+      lang === 'jap' ||
+      name.includes('japanese') ||
+      name.includes('original')
+    );
+  });
+  if (matchIndex !== -1 && hls.audioTrack !== matchIndex) {
+    hls.audioTrack = matchIndex;
+  }
 }
 
 function formatTime(sec: number): string {
@@ -345,8 +383,8 @@ export function VideoPlayer({
 
   const proxiedStreamUrl = useMemo(() => {
     if (!activeSource || !streamData) return '';
-    return buildProxiedUrl(activeSource.url, streamData.headers?.Referer);
-  }, [activeSource, streamData]);
+    return buildProxiedUrl(activeSource.url, streamData.headers?.Referer, audioTrack);
+  }, [activeSource, streamData, audioTrack]);
 
   const proxiedSubtitles = useMemo(() => {
     if (offlineRecord) return offlineSubtitleUrls;
@@ -562,30 +600,20 @@ export function VideoPlayer({
       hls.on(Hls.Events.MANIFEST_PARSED, (_evt, data) => {
         setLoadingStream(false);
         const levels = data.levels || [];
-        const mapped: QualityLevelOption[] = [];
+        let mapped: QualityLevelOption[] = mapHlsLevelsToQualityOptions(levels);
 
-        for (const targetHeight of TARGET_QUALITY_HEIGHTS) {
-          const matchIdx = levels.findIndex((lvl) => lvl.height === targetHeight);
-          if (matchIdx !== -1) {
-            mapped.push({
-              label: `${targetHeight}p`,
-              levelIndex: matchIdx,
-              height: targetHeight,
-            });
+        // If manifest has a single unnamed level, check activeSource.quality label
+        if (mapped.length === 0 && activeSource?.quality) {
+          const parsedH = Number(String(activeSource.quality).replace(/[^0-9]/g, ''));
+          if (parsedH >= 240 && parsedH <= 1080) {
+            mapped = [
+              {
+                label: `${parsedH}p`,
+                levelIndex: 0,
+                height: parsedH,
+              },
+            ];
           }
-        }
-
-        if (mapped.length === 0) {
-          levels.forEach((lvl, idx) => {
-            if (lvl.height) {
-              mapped.push({
-                label: `${lvl.height}p`,
-                levelIndex: idx,
-                height: lvl.height,
-              });
-            }
-          });
-          mapped.sort((a, b) => b.height - a.height);
         }
 
         setQualityOptions(mapped);
@@ -598,10 +626,16 @@ export function VideoPlayer({
         const startLevel = initialMatch ? initialMatch.levelIndex : -1;
         setSelectedQualityIndex(startLevel);
         hls.currentLevel = startLevel;
+        selectHlsAudioTrack(hls, audioTrack);
         applyInitialPosition();
       });
 
+      hls.on(Hls.Events.AUDIO_TRACKS_UPDATED, () => {
+        selectHlsAudioTrack(hls, audioTrack);
+      });
+
       hls.on(Hls.Events.LEVEL_LOADED, () => {
+        selectHlsAudioTrack(hls, audioTrack);
         applyInitialPosition();
       });
 
@@ -652,6 +686,11 @@ export function VideoPlayer({
 
     const onReady = () => {
       setLoadingStream(false);
+      if (video.videoHeight > 0) {
+        const mapped = mapHlsLevelsToQualityOptions([{ height: video.videoHeight }]);
+        setQualityOptions(mapped);
+        onQualityLevelsChangeRef.current?.(mapped);
+      }
       applyInitialPosition();
     };
     const onNativeError = () => {
@@ -704,21 +743,44 @@ export function VideoPlayer({
     };
   }, [initialPositionSeconds, episodeId]);
 
-  // Sync preferredQuality changes from parent or custom selector
+  // Sync preferredQuality changes from parent or custom selector without resetting playback position
   useEffect(() => {
     const hls = hlsRef.current;
+    const video = localVideoRef.current;
     if (!hls) return;
+
+    const savedTime = video && Number.isFinite(video.currentTime) ? video.currentTime : 0;
+    const wasPlaying = video ? !video.paused : false;
+
+    const restorePositionIfNeeded = () => {
+      if (!video || savedTime <= 1) return;
+      if (Math.abs(video.currentTime - savedTime) > 1.5) {
+        try {
+          video.currentTime = savedTime;
+        } catch {
+          // ignore
+        }
+      }
+      if (wasPlaying && video.paused) {
+        void video.play().catch(() => {});
+      }
+    };
+
     if (!preferredQuality || preferredQuality === 'auto') {
-      hls.currentLevel = -1;
-      setSelectedQualityIndex(-1);
+      if (hls.currentLevel !== -1) {
+        hls.currentLevel = -1;
+        setSelectedQualityIndex(-1);
+        restorePositionIfNeeded();
+      }
       return;
     }
     const matched = qualityOptions.find(
       (opt) => opt.label.toLowerCase() === preferredQuality.toLowerCase()
     );
-    if (matched) {
+    if (matched && hls.currentLevel !== matched.levelIndex) {
       hls.currentLevel = matched.levelIndex;
       setSelectedQualityIndex(matched.levelIndex);
+      restorePositionIfNeeded();
     }
   }, [preferredQuality, qualityOptions]);
 

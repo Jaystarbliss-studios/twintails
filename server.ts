@@ -36,6 +36,25 @@ import {
   resolveEpisodeSkipTimes,
   saveAdminSkipOverride,
 } from './src/utils/skipTimesResolver.ts';
+import {
+  buildDailyEpisodeAllowanceKey,
+  DAILY_FREE_EPISODE_LIMIT,
+  evaluateEpisodeAllowance,
+  getLagosViewingDayKey,
+  getNextLagosResetTimestamp,
+  resolvePremiumPricingForCountry,
+  SUPPORTED_PRICING_COUNTRIES,
+} from './src/utils/dailyAllowanceLogic.ts';
+import {
+  fetchAniListNovelById,
+  fetchAniListNovelsCatalog,
+  fetchRelatedNovelsForMedia,
+} from './src/lib/novels/anilistNovels.ts';
+import {
+  listNovelSources,
+  readScrapedNovelChapter,
+  resolveNovelChapters,
+} from './src/lib/novels/providers/index.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -433,6 +452,143 @@ async function startServer() {
     res.status(result.status).json(result.body);
   });
 
+  // ------------------------------------------------------------------
+  // Real Multi-Source Novels Engine (AniList Metadata + Live Scrapers)
+  // ------------------------------------------------------------------
+  app.get('/api/novels', async (req, res) => {
+    try {
+      const idParam = req.query.id ? Number(req.query.id) : undefined;
+      if (idParam && Number.isInteger(idParam) && idParam > 0) {
+        const novel = await fetchAniListNovelById(idParam);
+        if (!novel) {
+          res.status(404).json({ error: 'Novel not found on AniList.' });
+          return;
+        }
+        res.setHeader('Cache-Control', 'public, max-age=300, stale-while-revalidate=600');
+        res.json({ novel, sources: listNovelSources() });
+        return;
+      }
+
+      const relatedAnilistId = req.query.relatedToAnilistId
+        ? Number(req.query.relatedToAnilistId)
+        : undefined;
+      const relatedTitle = req.query.relatedTitle ? String(req.query.relatedTitle).trim() : '';
+      const relatedMediaType =
+        String(req.query.mediaType || 'ANIME').toUpperCase() === 'MANGA' ? 'MANGA' : 'ANIME';
+
+      if ((relatedAnilistId && Number.isInteger(relatedAnilistId) && relatedAnilistId > 0) || relatedTitle) {
+        const novels = await fetchRelatedNovelsForMedia({
+          anilistId:
+            relatedAnilistId && Number.isInteger(relatedAnilistId) && relatedAnilistId > 0
+              ? relatedAnilistId
+              : undefined,
+          title: relatedTitle || undefined,
+          mediaType: relatedMediaType,
+        });
+        res.setHeader('Cache-Control', 'public, max-age=300, stale-while-revalidate=600');
+        res.json({ novels, sources: listNovelSources() });
+        return;
+      }
+
+      const catalog = await fetchAniListNovelsCatalog({
+        q: req.query.q ? String(req.query.q) : undefined,
+        genre: req.query.genre ? String(req.query.genre) : undefined,
+        status: req.query.status ? String(req.query.status) : undefined,
+        sort: req.query.sort ? String(req.query.sort) : undefined,
+        page: req.query.page ? Number(req.query.page) : 1,
+        perPage: req.query.perPage ? Number(req.query.perPage) : 24,
+      });
+      res.setHeader('Cache-Control', 'public, max-age=300, stale-while-revalidate=600');
+      res.json({ ...catalog, sources: listNovelSources() });
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Unable to fetch novels metadata from AniList.',
+        novels: [],
+        sources: listNovelSources(),
+      });
+    }
+  });
+
+  app.get('/api/novels/chapters', async (req, res) => {
+    const title = String(req.query.title || '').trim().slice(0, 180);
+    const source = req.query.source ? String(req.query.source).trim().slice(0, 40) : undefined;
+    const altTitlesRaw = req.query.altTitles ? String(req.query.altTitles).slice(0, 600) : '';
+    const altTitles = altTitlesRaw
+      ? altTitlesRaw
+          .split('||')
+          .map((t) => t.trim())
+          .filter(Boolean)
+          .slice(0, 6)
+      : [];
+
+    if (!title) {
+      res.status(400).json({
+        error: 'Missing required "title" query parameter.',
+        availableSources: listNovelSources(),
+        chapters: [],
+      });
+      return;
+    }
+
+    try {
+      const result = await resolveNovelChapters({ title, altTitles, source });
+      if (result.chapters.length > 0) {
+        res.setHeader('Cache-Control', 'public, max-age=300, stale-while-revalidate=600');
+      } else {
+        res.setHeader('Cache-Control', 'no-store');
+      }
+      res.json(result);
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Unable to fetch chapters from external sources.',
+        sourceUsed: null,
+        sourceName: null,
+        availableSources: listNovelSources(),
+        novelTitleMatched: null,
+        novelUrl: null,
+        chapters: [],
+        attemptedSources: [],
+      });
+    }
+  });
+
+  app.get('/api/novels/read', async (req, res) => {
+    const url = String(req.query.url || '').trim();
+    const source = req.query.source ? String(req.query.source).trim().slice(0, 40) : undefined;
+
+    if (!url) {
+      res.status(400).json({ error: 'Missing required "url" query parameter.' });
+      return;
+    }
+
+    try {
+      const chapter = await readScrapedNovelChapter({ url, source });
+      res.setHeader('Cache-Control', 'public, max-age=600, stale-while-revalidate=1200');
+      res.json({
+        title: chapter.title,
+        paragraphs: chapter.paragraphs,
+        contentText: chapter.contentText,
+        wordCount: chapter.wordCount,
+        readingTimeMinutes: chapter.readingTimeMinutes,
+        sourceUsed: chapter.sourceId,
+        sourceName: chapter.sourceName,
+        chapterUrl: chapter.chapterUrl,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Chapter currently unavailable from external sources';
+      const isValidationError =
+        /not permitted|invalid target url|blocked|unsupported|missing required|protocol|credentials/i.test(
+          msg
+        );
+      res.status(isValidationError ? 400 : 502).json({
+        error: isValidationError
+          ? msg
+          : 'Chapter currently unavailable from external sources',
+        availableSources: listNovelSources(),
+      });
+    }
+  });
+
   app.options('/api/proxy', (_req, res) => {
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
@@ -442,12 +598,15 @@ async function startServer() {
 
   app.get('/api/proxy', async (req, res) => {
     const kindParam = req.query.kind ? String(req.query.kind) : '';
+    const audioParam = req.query.audio ? String(req.query.audio).toLowerCase() : '';
     const result = await fetchAndProxyStream({
       url: req.query.url ? String(req.query.url) : undefined,
       referer: req.query.referer ? String(req.query.referer) : undefined,
       userAgent: req.headers['user-agent'] ? String(req.headers['user-agent']) : undefined,
       rangeHeader: req.headers.range ? String(req.headers.range) : undefined,
       kind: kindParam === 'image' ? 'image' : 'stream',
+      preferredAudio:
+        audioParam === 'dub' ? 'dub' : audioParam === 'sub' ? 'sub' : undefined,
     });
 
     for (const [key, val] of Object.entries(result.headers)) {
@@ -549,6 +708,232 @@ async function startServer() {
       animeSlug: room.animeSlug,
       episodeId: room.episodeId,
       participantCount: room.participants.size,
+    });
+  });
+
+  // ------------------------------------------------------------------
+  // Authoritative Daily Free Anime Episode Allowance (8:00 AM Africa/Lagos Reset)
+  // ------------------------------------------------------------------
+  const serverAllowanceLedger = new Map<string, Set<string>>();
+
+  function resolveAllowanceBucketKeys(req: express.Request, actorId?: string): string[] {
+    const dayKey = getLagosViewingDayKey(Date.now());
+    const forwarded = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'local')
+      .split(',')[0]
+      .trim()
+      .slice(0, 64);
+    const cleanActor = String(actorId || '').trim().slice(0, 128);
+    const keys: string[] = [];
+    if (cleanActor) {
+      keys.push(`${dayKey}::uid:${cleanActor}`);
+    }
+    if (forwarded) {
+      keys.push(`${dayKey}::ip:${forwarded}`);
+    }
+    return keys.length > 0 ? keys : [`${dayKey}::anon`];
+  }
+
+  function getMergedServerStartedEpisodes(
+    bucketKeys: string[],
+    clientReported: string[] = []
+  ): string[] {
+    const merged = new Set<string>();
+    for (const k of clientReported) {
+      const clean = String(k || '').trim().toLowerCase().slice(0, 160);
+      if (clean) merged.add(clean);
+    }
+    for (const bk of bucketKeys) {
+      const set = serverAllowanceLedger.get(bk);
+      if (set) {
+        for (const item of set) merged.add(item);
+      }
+    }
+    return Array.from(merged);
+  }
+
+  function saveMergedServerStartedEpisodes(bucketKeys: string[], episodeKeys: string[]): void {
+    for (const bk of bucketKeys) {
+      let set = serverAllowanceLedger.get(bk);
+      if (!set) {
+        set = new Set<string>();
+        serverAllowanceLedger.set(bk, set);
+      }
+      for (const ek of episodeKeys) {
+        set.add(ek);
+      }
+    }
+  }
+
+  app.get('/api/allowance/status', (req, res) => {
+    const nowMs = Date.now();
+    const dayKey = getLagosViewingDayKey(nowMs);
+    const nextResetMs = getNextLagosResetTimestamp(nowMs);
+    const actorId = req.query.actorId ? String(req.query.actorId) : undefined;
+    const bucketKeys = resolveAllowanceBucketKeys(req, actorId);
+    const startedEpisodeKeys = getMergedServerStartedEpisodes(bucketKeys);
+    const usedCount = startedEpisodeKeys.length;
+    const remainingCount = Math.max(0, DAILY_FREE_EPISODE_LIMIT - usedCount);
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      dayKey,
+      timezone: 'Africa/Lagos',
+      resetHourLocal: '08:00 WAT',
+      serverNowMs: nowMs,
+      nextResetMs,
+      maxAllowance: DAILY_FREE_EPISODE_LIMIT,
+      startedEpisodeKeys,
+      usedCount,
+      remainingCount,
+    });
+  });
+
+  app.post('/api/allowance/consume', (req, res) => {
+    const nowMs = Date.now();
+    const dayKey = getLagosViewingDayKey(nowMs);
+    const nextResetMs = getNextLagosResetTimestamp(nowMs);
+    const body = (req.body || {}) as Record<string, unknown>;
+    const actorId = typeof body.actorId === 'string' ? body.actorId : undefined;
+    const animeSlug = String(body.animeSlug || '').trim().slice(0, 128);
+    const episodeId = String(body.episodeId || '').trim().slice(0, 128);
+    const isUnlimited = Boolean(body.isUnlimited);
+    const clientKeys = Array.isArray(body.startedEpisodeKeys)
+      ? body.startedEpisodeKeys.map((k) => String(k || '').trim()).filter(Boolean)
+      : [];
+
+    if (!animeSlug || !episodeId) {
+      res.status(400).json({ error: 'animeSlug and episodeId are required.' });
+      return;
+    }
+
+    const bucketKeys = resolveAllowanceBucketKeys(req, actorId);
+    const currentStarted = getMergedServerStartedEpisodes(bucketKeys, clientKeys);
+    const targetKey = buildDailyEpisodeAllowanceKey(animeSlug, episodeId);
+
+    const evaluation = evaluateEpisodeAllowance({
+      startedEpisodeKeys: currentStarted,
+      targetEpisodeKey: targetKey,
+      isUnlimited,
+      maxAllowance: DAILY_FREE_EPISODE_LIMIT,
+    });
+
+    if (evaluation.allowed) {
+      saveMergedServerStartedEpisodes(bucketKeys, evaluation.updatedStartedEpisodeKeys);
+    } else {
+      saveMergedServerStartedEpisodes(bucketKeys, currentStarted);
+    }
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ...evaluation,
+      dayKey,
+      timezone: 'Africa/Lagos',
+      resetHourLocal: '08:00 WAT',
+      serverNowMs: nowMs,
+      nextResetMs,
+    });
+  });
+
+  // ------------------------------------------------------------------
+  // Country-Aware Premium Membership & Stripe Checkout Readiness
+  // ------------------------------------------------------------------
+  app.get('/api/premium/pricing', (req, res) => {
+    const queryCountry = req.query.country ? String(req.query.country) : '';
+    const headerCountry =
+      String(
+        req.headers['x-appengine-country'] ||
+          req.headers['cf-ipcountry'] ||
+          req.headers['x-country-code'] ||
+          ''
+      )
+        .trim()
+        .toUpperCase();
+
+    const effectiveCountry = (queryCountry || headerCountry || 'NG').trim().toUpperCase();
+    const tier = resolvePremiumPricingForCountry(effectiveCountry);
+    const stripeConfigured = Boolean((process.env.STRIPE_SECRET_KEY || '').trim());
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      detectedCountry: effectiveCountry,
+      pricing: tier,
+      supportedCountries: SUPPORTED_PRICING_COUNTRIES,
+      paymentProvider: 'stripe',
+      stripeConfigured,
+    });
+  });
+
+  app.post('/api/premium/create-checkout-session', async (req, res) => {
+    const body = (req.body || {}) as Record<string, unknown>;
+    const countryCode = String(body.countryCode || 'NG').trim().toUpperCase();
+    const email = String(body.email || '').trim().slice(0, 160);
+    const uid = String(body.uid || '').trim().slice(0, 128);
+    const tier = resolvePremiumPricingForCountry(countryCode);
+    const stripeSecretKey = (process.env.STRIPE_SECRET_KEY || '').trim();
+
+    if (!uid || !email) {
+      res.status(400).json({ error: 'Please sign in with your TwinTails account to apply for Premium Membership.' });
+      return;
+    }
+
+    if (stripeSecretKey) {
+      try {
+        const origin =
+          (process.env.APP_URL || '').trim().replace(/\/+$/, '') ||
+          `${req.protocol}://${req.get('host')}`;
+        const form = new URLSearchParams();
+        form.set('mode', 'subscription');
+        form.set('customer_email', email);
+        form.set('client_reference_id', uid);
+        form.set('success_url', `${origin}/profile?premium_checkout=success`);
+        form.set('cancel_url', `${origin}/profile?premium_checkout=cancelled`);
+        form.set('line_items[0][quantity]', '1');
+        form.set('line_items[0][price_data][currency]', tier.currency.toLowerCase());
+        form.set('line_items[0][price_data][unit_amount]', String(tier.amountMinor));
+        form.set('line_items[0][price_data][recurring][interval]', 'month');
+        form.set('line_items[0][price_data][product_data][name]', 'TwinTails Premium Membership');
+        form.set(
+          'line_items[0][price_data][product_data][description]',
+          'Unlimited daily anime episodes and supporter recognition on TwinTails.'
+        );
+
+        const stripeRes = await fetch('https://api.stripe.com/v1/checkout/sessions', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${stripeSecretKey}`,
+            'Content-Type': 'application/x-www-form-urlencoded',
+          },
+          body: form.toString(),
+          signal: AbortSignal.timeout(8000),
+        });
+
+        if (stripeRes.ok) {
+          const session = (await stripeRes.json()) as { id?: string; url?: string };
+          if (session.url) {
+            res.json({
+              ok: true,
+              mode: 'stripe_redirect',
+              stripeConfigured: true,
+              sessionId: session.id || '',
+              checkoutUrl: session.url,
+              pricing: tier,
+            });
+            return;
+          }
+        }
+      } catch {
+        // Fall through to application-recorded status if live Stripe session creation fails
+      }
+    }
+
+    // Security requirement: Do NOT automatically grant unlimited viewing before verified payment
+    res.json({
+      ok: true,
+      mode: 'application_recorded',
+      stripeConfigured: false,
+      pricing: tier,
+      message:
+        'Your Premium Membership application has been recorded. Live Stripe checkout credentials are being finalized; your account remains on the 10 free daily episodes plan until payment verification is completed.',
     });
   });
 

@@ -4,6 +4,8 @@ import {
   deleteDoc,
   doc,
   getDoc,
+  getDocs,
+  limit,
   onSnapshot,
   query,
   serverTimestamp,
@@ -34,9 +36,153 @@ function clampString(val: string, max: number): string {
   return val.trim().slice(0, max);
 }
 
+function isDocNotFoundError(err: unknown): boolean {
+  const code =
+    typeof err === 'object' && err !== null && 'code' in err
+      ? String((err as { code: unknown }).code).toLowerCase()
+      : '';
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  return code === 'not-found' || msg.includes('no document to update');
+}
+
+const MANGA_CACHE_TTL_MS = 15 * 60 * 1000;
+const MANGA_CATALOG_CACHE_KEY = 'twintails_v2_manga_catalog_cache';
+const MANGA_CHAPTERS_CACHE_KEY = 'twintails_v2_manga_chapters_cache';
+const MANGA_PAGES_CACHE_KEY = 'twintails_v2_manga_pages_cache';
+
+const mangaMemoryCache = new Map<string, { data: unknown; expiresAt: number }>();
+
+function readMangaCache<T>(key: string): T | null {
+  const mem = mangaMemoryCache.get(key);
+  if (mem && Date.now() < mem.expiresAt) {
+    return mem.data as T;
+  }
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const raw = localStorage.getItem(key);
+      if (raw) {
+        const parsed = JSON.parse(raw) as { savedAt?: number; data?: T };
+        if (
+          typeof parsed.savedAt === 'number' &&
+          Date.now() - parsed.savedAt < MANGA_CACHE_TTL_MS &&
+          parsed.data !== undefined
+        ) {
+          mangaMemoryCache.set(key, {
+            data: parsed.data,
+            expiresAt: parsed.savedAt + MANGA_CACHE_TTL_MS,
+          });
+          return parsed.data;
+        }
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return null;
+}
+
+function writeMangaCache<T>(key: string, data: T): void {
+  const now = Date.now();
+  mangaMemoryCache.set(key, { data, expiresAt: now + MANGA_CACHE_TTL_MS });
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(key, JSON.stringify({ savedAt: now, data }));
+    }
+  } catch {
+    // ignore storage quota errors; in-memory cache remains active
+  }
+}
+
+function clearMangaCache(key: string): void {
+  mangaMemoryCache.delete(key);
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.removeItem(key);
+    }
+  } catch {
+    // ignore
+  }
+}
+
+const knownMangaLibraryDocs = new Set<string>();
+const knownReadingProgressDocs = new Set<string>();
+const knownReadingHistoryDocs = new Set<string>();
+const knownMangaReviewDocs = new Set<string>();
+
+let inFlightMangaCatalog: Promise<Manga[]> | null = null;
+let inFlightMangaChapters: Promise<MangaChapter[]> | null = null;
+let inFlightMangaPages: Promise<MangaPage[]> | null = null;
+
 // ------------------------------------------------------------------
 // Manga Catalog Overrides & Admin Management
 // ------------------------------------------------------------------
+
+function mapMangaCatalogDocs(
+  docs: Array<{ id: string; data: () => Record<string, unknown> }>
+): Manga[] {
+  return docs.map((d) => {
+    const data = d.data();
+    return {
+      id: String(data.id || d.id),
+      slug: String(data.slug || d.id),
+      anilistId: typeof data.anilistId === 'number' ? data.anilistId : undefined,
+      linkedAnimeSlug:
+        typeof data.linkedAnimeSlug === 'string' && data.linkedAnimeSlug
+          ? data.linkedAnimeSlug
+          : undefined,
+      title: String(data.title || 'Untitled Manga'),
+      alternativeTitle: String(data.alternativeTitle || ''),
+      author: String(data.author || 'Unknown Author'),
+      artist: String(data.artist || data.author || 'Unknown Artist'),
+      synopsis: String(data.synopsis || ''),
+      genres: Array.isArray(data.genres) ? data.genres.map(String) : ['Action'],
+      releaseYear: Number(data.releaseYear) || 2024,
+      publicationStatus: (data.publicationStatus as Manga['publicationStatus']) || 'Ongoing',
+      demographic: (data.demographic as Manga['demographic']) || 'Shonen',
+      totalChapters: Number(data.totalChapters) || 0,
+      latestChapterNumber: Number(data.latestChapterNumber) || 1,
+      latestChapterTitle: String(data.latestChapterTitle || 'Chapter 1'),
+      communityRating: Number(data.communityRating) || 8.5,
+      ratingCount: Number(data.ratingCount) || 100,
+      popularityScore: Number(data.popularityScore) || 80,
+      readCount: Number(data.readCount) || 0,
+      coverImage: String(data.coverImage || ''),
+      bannerImage: String(data.bannerImage || ''),
+      collections: Array.isArray(data.collections)
+        ? (data.collections as Manga['collections'])
+        : [],
+      chapters: [],
+      similarMangaIds: Array.isArray(data.similarMangaIds)
+        ? data.similarMangaIds.map(String)
+        : [],
+      isFeatured: Boolean(data.isFeatured),
+      isTrending: Boolean(data.isTrending),
+      isNewRelease: Boolean(data.isNewRelease),
+      deleted: Boolean(data.deleted),
+    };
+  });
+}
+
+export function invalidateMangaCatalogCache(): void {
+  clearMangaCache(MANGA_CATALOG_CACHE_KEY);
+}
+
+export async function fetchMangaCatalogOverridesCached(): Promise<Manga[]> {
+  const cached = readMangaCache<Manga[]>(MANGA_CATALOG_CACHE_KEY);
+  if (cached) return cached;
+  if (inFlightMangaCatalog) return inFlightMangaCatalog;
+
+  inFlightMangaCatalog = getDocs(collection(db, 'mangaCatalog'))
+    .then((snap) => {
+      const items = mapMangaCatalogDocs(snap.docs);
+      writeMangaCache(MANGA_CATALOG_CACHE_KEY, items);
+      return items;
+    })
+    .finally(() => {
+      inFlightMangaCatalog = null;
+    });
+  return inFlightMangaCatalog;
+}
 
 export function subscribeMangaCatalogOverrides(
   onData: (items: Manga[]) => void,
@@ -45,47 +191,8 @@ export function subscribeMangaCatalogOverrides(
   return onSnapshot(
     collection(db, 'mangaCatalog'),
     (snap) => {
-      const items: Manga[] = snap.docs.map((d) => {
-        const data = d.data();
-        return {
-          id: String(data.id || d.id),
-          slug: String(data.slug || d.id),
-          anilistId: typeof data.anilistId === 'number' ? data.anilistId : undefined,
-          linkedAnimeSlug:
-            typeof data.linkedAnimeSlug === 'string' && data.linkedAnimeSlug
-              ? data.linkedAnimeSlug
-              : undefined,
-          title: String(data.title || 'Untitled Manga'),
-          alternativeTitle: String(data.alternativeTitle || ''),
-          author: String(data.author || 'Unknown Author'),
-          artist: String(data.artist || data.author || 'Unknown Artist'),
-          synopsis: String(data.synopsis || ''),
-          genres: Array.isArray(data.genres) ? data.genres.map(String) : ['Action'],
-          releaseYear: Number(data.releaseYear) || 2024,
-          publicationStatus: (data.publicationStatus as Manga['publicationStatus']) || 'Ongoing',
-          demographic: (data.demographic as Manga['demographic']) || 'Shonen',
-          totalChapters: Number(data.totalChapters) || 0,
-          latestChapterNumber: Number(data.latestChapterNumber) || 1,
-          latestChapterTitle: String(data.latestChapterTitle || 'Chapter 1'),
-          communityRating: Number(data.communityRating) || 8.5,
-          ratingCount: Number(data.ratingCount) || 100,
-          popularityScore: Number(data.popularityScore) || 80,
-          readCount: Number(data.readCount) || 0,
-          coverImage: String(data.coverImage || ''),
-          bannerImage: String(data.bannerImage || ''),
-          collections: Array.isArray(data.collections)
-            ? (data.collections as Manga['collections'])
-            : [],
-          chapters: [],
-          similarMangaIds: Array.isArray(data.similarMangaIds)
-            ? data.similarMangaIds.map(String)
-            : [],
-          isFeatured: Boolean(data.isFeatured),
-          isTrending: Boolean(data.isTrending),
-          isNewRelease: Boolean(data.isNewRelease),
-          deleted: Boolean(data.deleted),
-        };
-      });
+      const items = mapMangaCatalogDocs(snap.docs);
+      writeMangaCache(MANGA_CATALOG_CACHE_KEY, items);
       onData(items);
     },
     (error) => {
@@ -146,6 +253,7 @@ export async function saveMangaCatalogItem(manga: Manga, updatedBy: string): Pro
 
   try {
     await setDoc(ref, payload);
+    invalidateMangaCatalogCache();
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `mangaCatalog/${safeId}`);
   }
@@ -155,6 +263,84 @@ export async function saveMangaCatalogItem(manga: Manga, updatedBy: string): Pro
 // Manga Chapters & Pages
 // ------------------------------------------------------------------
 
+function mapMangaChapterDocs(
+  docs: Array<{ id: string; data: () => Record<string, unknown> }>
+): MangaChapter[] {
+  return docs.map((d) => {
+    const data = d.data();
+    return {
+      id: String(data.id || d.id),
+      mangaId: String(data.mangaId),
+      chapterNumber: Number(data.chapterNumber) || 1,
+      volume: typeof data.volume === 'number' ? data.volume : undefined,
+      title: String(data.title || `Chapter ${data.chapterNumber || 1}`),
+      releaseDate: String(data.releaseDate || ''),
+      pageCount: Number(data.pageCount) || 0,
+      sourceType: (data.sourceType as MangaChapter['sourceType']) || 'pages',
+      externalUrl: typeof data.externalUrl === 'string' ? data.externalUrl : '',
+      externalProvider: typeof data.externalProvider === 'string' ? data.externalProvider : '',
+      licenseNote: String(data.licenseNote || ''),
+      isPublished: data.isPublished !== false,
+      pages: [],
+    };
+  });
+}
+
+function mapMangaPageDocs(
+  docs: Array<{ id: string; data: () => Record<string, unknown> }>
+): MangaPage[] {
+  return docs.map((d) => {
+    const data = d.data();
+    return {
+      id: String(data.id || d.id),
+      mangaId: String(data.mangaId),
+      chapterId: String(data.chapterId),
+      pageNumber: Number(data.pageNumber) || 1,
+      imageUrl: String(data.imageUrl || ''),
+      caption: typeof data.caption === 'string' ? data.caption : undefined,
+    };
+  });
+}
+
+export function invalidateMangaChaptersAndPagesCache(): void {
+  clearMangaCache(MANGA_CHAPTERS_CACHE_KEY);
+  clearMangaCache(MANGA_PAGES_CACHE_KEY);
+}
+
+export async function fetchMangaChaptersCached(): Promise<MangaChapter[]> {
+  const cached = readMangaCache<MangaChapter[]>(MANGA_CHAPTERS_CACHE_KEY);
+  if (cached) return cached;
+  if (inFlightMangaChapters) return inFlightMangaChapters;
+
+  inFlightMangaChapters = getDocs(collection(db, 'mangaChapters'))
+    .then((snap) => {
+      const items = mapMangaChapterDocs(snap.docs);
+      writeMangaCache(MANGA_CHAPTERS_CACHE_KEY, items);
+      return items;
+    })
+    .finally(() => {
+      inFlightMangaChapters = null;
+    });
+  return inFlightMangaChapters;
+}
+
+export async function fetchMangaPagesCached(): Promise<MangaPage[]> {
+  const cached = readMangaCache<MangaPage[]>(MANGA_PAGES_CACHE_KEY);
+  if (cached) return cached;
+  if (inFlightMangaPages) return inFlightMangaPages;
+
+  inFlightMangaPages = getDocs(collection(db, 'mangaPages'))
+    .then((snap) => {
+      const items = mapMangaPageDocs(snap.docs);
+      writeMangaCache(MANGA_PAGES_CACHE_KEY, items);
+      return items;
+    })
+    .finally(() => {
+      inFlightMangaPages = null;
+    });
+  return inFlightMangaPages;
+}
+
 export function subscribeMangaChapters(
   onData: (chapters: MangaChapter[]) => void,
   onError?: (err: unknown) => void
@@ -162,24 +348,8 @@ export function subscribeMangaChapters(
   return onSnapshot(
     collection(db, 'mangaChapters'),
     (snap) => {
-      const chapters: MangaChapter[] = snap.docs.map((d) => {
-        const data = d.data();
-        return {
-          id: String(data.id || d.id),
-          mangaId: String(data.mangaId),
-          chapterNumber: Number(data.chapterNumber) || 1,
-          volume: typeof data.volume === 'number' ? data.volume : undefined,
-          title: String(data.title || `Chapter ${data.chapterNumber || 1}`),
-          releaseDate: String(data.releaseDate || ''),
-          pageCount: Number(data.pageCount) || 0,
-          sourceType: (data.sourceType as MangaChapter['sourceType']) || 'pages',
-          externalUrl: typeof data.externalUrl === 'string' ? data.externalUrl : '',
-          externalProvider: typeof data.externalProvider === 'string' ? data.externalProvider : '',
-          licenseNote: String(data.licenseNote || ''),
-          isPublished: data.isPublished !== false,
-          pages: [],
-        };
-      });
+      const chapters = mapMangaChapterDocs(snap.docs);
+      writeMangaCache(MANGA_CHAPTERS_CACHE_KEY, chapters);
       onData(chapters);
     },
     (error) => {
@@ -196,17 +366,8 @@ export function subscribeMangaPages(
   return onSnapshot(
     collection(db, 'mangaPages'),
     (snap) => {
-      const pages: MangaPage[] = snap.docs.map((d) => {
-        const data = d.data();
-        return {
-          id: String(data.id || d.id),
-          mangaId: String(data.mangaId),
-          chapterId: String(data.chapterId),
-          pageNumber: Number(data.pageNumber) || 1,
-          imageUrl: String(data.imageUrl || ''),
-          caption: typeof data.caption === 'string' ? data.caption : undefined,
-        };
-      });
+      const pages = mapMangaPageDocs(snap.docs);
+      writeMangaCache(MANGA_PAGES_CACHE_KEY, pages);
       onData(pages);
     },
     (error) => {
@@ -270,6 +431,7 @@ export async function saveMangaChapterWithPages(
       }
       await setDoc(doc(db, 'mangaPages', safePageId), pagePayload);
     }
+    invalidateMangaChaptersAndPagesCache();
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `mangaChapters/${safeId}`);
   }
@@ -281,6 +443,7 @@ export async function deleteMangaChapterById(chapterId: string, pageIds: string[
     for (const pid of pageIds) {
       await deleteDoc(doc(db, 'mangaPages', pid)).catch(() => {});
     }
+    invalidateMangaChaptersAndPagesCache();
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, `mangaChapters/${chapterId}`);
   }
@@ -295,11 +458,16 @@ export function subscribeMangaLibrary(
   onData: (entries: MangaLibraryEntry[]) => void,
   onError?: (err: unknown) => void
 ): Unsubscribe {
-  const q = query(collection(db, 'users', uid, 'mangaLibrary'), where('userId', '==', uid));
+  const q = query(
+    collection(db, 'users', uid, 'mangaLibrary'),
+    where('userId', '==', uid),
+    limit(250)
+  );
   return onSnapshot(
     q,
     (snap) => {
       const items: MangaLibraryEntry[] = snap.docs.map((d) => {
+        knownMangaLibraryDocs.add(`${uid}__${d.id}`);
         const data = d.data();
         return {
           userId: String(data.userId),
@@ -328,26 +496,37 @@ export async function upsertMangaLibraryEntry(
   isFavorite: boolean
 ): Promise<void> {
   const ref = doc(db, 'users', uid, 'mangaLibrary', mangaId);
+  const key = `${uid}__${mangaId}`;
+  const patch = {
+    status,
+    isFollowing,
+    isFavorite,
+    updatedAt: serverTimestamp(),
+  };
+
   try {
+    if (knownMangaLibraryDocs.has(key)) {
+      try {
+        await updateDoc(ref, patch);
+        return;
+      } catch (err) {
+        if (!isDocNotFoundError(err)) throw err;
+        knownMangaLibraryDocs.delete(key);
+      }
+    }
+
     const snap = await getDoc(ref);
     if (snap.exists()) {
-      await updateDoc(ref, {
-        status,
-        isFollowing,
-        isFavorite,
-        updatedAt: serverTimestamp(),
-      });
+      await updateDoc(ref, patch);
     } else {
       await setDoc(ref, {
         userId: uid,
         mangaId,
-        status,
-        isFollowing,
-        isFavorite,
+        ...patch,
         addedAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
       });
     }
+    knownMangaLibraryDocs.add(key);
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `users/${uid}/mangaLibrary/${mangaId}`);
   }
@@ -357,6 +536,7 @@ export async function removeMangaLibraryEntry(uid: string, mangaId: string): Pro
   const ref = doc(db, 'users', uid, 'mangaLibrary', mangaId);
   try {
     await deleteDoc(ref);
+    knownMangaLibraryDocs.delete(`${uid}__${mangaId}`);
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, `users/${uid}/mangaLibrary/${mangaId}`);
   }
@@ -371,11 +551,16 @@ export function subscribeReadingProgress(
   onData: (entries: MangaReadingProgress[]) => void,
   onError?: (err: unknown) => void
 ): Unsubscribe {
-  const q = query(collection(db, 'users', uid, 'readingProgress'), where('userId', '==', uid));
+  const q = query(
+    collection(db, 'users', uid, 'readingProgress'),
+    where('userId', '==', uid),
+    limit(250)
+  );
   return onSnapshot(
     q,
     (snap) => {
       const items: MangaReadingProgress[] = snap.docs.map((d) => {
+        knownReadingProgressDocs.add(`${uid}__${d.id}`);
         const data = d.data();
         return {
           userId: String(data.userId),
@@ -405,11 +590,16 @@ export function subscribeReadingHistory(
   onData: (entries: MangaReadingHistoryEntry[]) => void,
   onError?: (err: unknown) => void
 ): Unsubscribe {
-  const q = query(collection(db, 'users', uid, 'readingHistory'), where('userId', '==', uid));
+  const q = query(
+    collection(db, 'users', uid, 'readingHistory'),
+    where('userId', '==', uid),
+    limit(250)
+  );
   return onSnapshot(
     q,
     (snap) => {
       const items: MangaReadingHistoryEntry[] = snap.docs.map((d) => {
+        knownReadingHistoryDocs.add(`${uid}__${d.id}`);
         const data = d.data();
         return {
           userId: String(data.userId),
@@ -450,57 +640,78 @@ export async function saveMangaReadingState(params: {
   const safeCompletedIds = Array.from(new Set(params.completedChapterIds)).slice(0, 500);
 
   const progressRef = doc(db, 'users', params.userId, 'readingProgress', params.mangaId);
+  const progressKey = `${params.userId}__${params.mangaId}`;
   const chapterKey = params.chapterId.replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 180);
   const historyRef = doc(db, 'users', params.userId, 'readingHistory', chapterKey);
+  const historyKey = `${params.userId}__${chapterKey}`;
+
+  const progressPatch = {
+    chapterId: params.chapterId,
+    chapterNumber: safeChNum,
+    chapterTitle: safeTitle,
+    currentPage: safePage,
+    totalPages: safeTotal,
+    completedChapterIds: safeCompletedIds,
+    lastReadAt: serverTimestamp(),
+  };
+
+  const historyPatch = {
+    chapterNumber: safeChNum,
+    chapterTitle: safeTitle,
+    lastPage: safePage,
+    totalPages: safeTotal,
+    completed: Boolean(params.chapterCompleted),
+    lastReadAt: serverTimestamp(),
+  };
 
   try {
-    const progSnap = await getDoc(progressRef);
-    if (progSnap.exists()) {
-      await updateDoc(progressRef, {
-        chapterId: params.chapterId,
-        chapterNumber: safeChNum,
-        chapterTitle: safeTitle,
-        currentPage: safePage,
-        totalPages: safeTotal,
-        completedChapterIds: safeCompletedIds,
-        lastReadAt: serverTimestamp(),
-      });
-    } else {
-      await setDoc(progressRef, {
-        userId: params.userId,
-        mangaId: params.mangaId,
-        chapterId: params.chapterId,
-        chapterNumber: safeChNum,
-        chapterTitle: safeTitle,
-        currentPage: safePage,
-        totalPages: safeTotal,
-        completedChapterIds: safeCompletedIds,
-        lastReadAt: serverTimestamp(),
-      });
+    let progUpdated = false;
+    if (knownReadingProgressDocs.has(progressKey)) {
+      try {
+        await updateDoc(progressRef, progressPatch);
+        progUpdated = true;
+      } catch (err) {
+        if (!isDocNotFoundError(err)) throw err;
+        knownReadingProgressDocs.delete(progressKey);
+      }
+    }
+    if (!progUpdated) {
+      const progSnap = await getDoc(progressRef);
+      if (progSnap.exists()) {
+        await updateDoc(progressRef, progressPatch);
+      } else {
+        await setDoc(progressRef, {
+          userId: params.userId,
+          mangaId: params.mangaId,
+          ...progressPatch,
+        });
+      }
+      knownReadingProgressDocs.add(progressKey);
     }
 
-    const histSnap = await getDoc(historyRef);
-    if (histSnap.exists()) {
-      await updateDoc(historyRef, {
-        chapterNumber: safeChNum,
-        chapterTitle: safeTitle,
-        lastPage: safePage,
-        totalPages: safeTotal,
-        completed: Boolean(params.chapterCompleted),
-        lastReadAt: serverTimestamp(),
-      });
-    } else {
-      await setDoc(historyRef, {
-        userId: params.userId,
-        mangaId: params.mangaId,
-        chapterId: params.chapterId,
-        chapterNumber: safeChNum,
-        chapterTitle: safeTitle,
-        lastPage: safePage,
-        totalPages: safeTotal,
-        completed: Boolean(params.chapterCompleted),
-        lastReadAt: serverTimestamp(),
-      });
+    let histUpdated = false;
+    if (knownReadingHistoryDocs.has(historyKey)) {
+      try {
+        await updateDoc(historyRef, historyPatch);
+        histUpdated = true;
+      } catch (err) {
+        if (!isDocNotFoundError(err)) throw err;
+        knownReadingHistoryDocs.delete(historyKey);
+      }
+    }
+    if (!histUpdated) {
+      const histSnap = await getDoc(historyRef);
+      if (histSnap.exists()) {
+        await updateDoc(historyRef, historyPatch);
+      } else {
+        await setDoc(historyRef, {
+          userId: params.userId,
+          mangaId: params.mangaId,
+          chapterId: params.chapterId,
+          ...historyPatch,
+        });
+      }
+      knownReadingHistoryDocs.add(historyKey);
     }
   } catch (error) {
     handleFirestoreError(
@@ -598,30 +809,38 @@ export async function upsertMangaReview(params: {
   const safeAuthor = clampString(params.authorName || 'Member', 60);
   const safePhoto = (params.authorPhoto || '').slice(0, 60000);
 
+  const patch = {
+    rating: safeRating,
+    title: safeTitle,
+    body: safeBody,
+    authorName: safeAuthor,
+    authorPhoto: safePhoto,
+    updatedAt: serverTimestamp(),
+  };
+
   try {
+    if (knownMangaReviewDocs.has(reviewId)) {
+      try {
+        await updateDoc(ref, patch);
+        return;
+      } catch (err) {
+        if (!isDocNotFoundError(err)) throw err;
+        knownMangaReviewDocs.delete(reviewId);
+      }
+    }
+
     const snap = await getDoc(ref);
     if (snap.exists()) {
-      await updateDoc(ref, {
-        rating: safeRating,
-        title: safeTitle,
-        body: safeBody,
-        authorName: safeAuthor,
-        authorPhoto: safePhoto,
-        updatedAt: serverTimestamp(),
-      });
+      await updateDoc(ref, patch);
     } else {
       await setDoc(ref, {
         mangaId: params.mangaId,
         userId: params.userId,
-        authorName: safeAuthor,
-        authorPhoto: safePhoto,
-        rating: safeRating,
-        title: safeTitle,
-        body: safeBody,
+        ...patch,
         createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
       });
     }
+    knownMangaReviewDocs.add(reviewId);
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `mangaReviews/${reviewId}`);
   }
@@ -631,6 +850,7 @@ export async function deleteMangaReview(mangaId: string, userId: string): Promis
   const reviewId = `${mangaId}__${userId}`;
   try {
     await deleteDoc(doc(db, 'mangaReviews', reviewId));
+    knownMangaReviewDocs.delete(reviewId);
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, `mangaReviews/${reviewId}`);
   }
@@ -639,6 +859,7 @@ export async function deleteMangaReview(mangaId: string, userId: string): Promis
 export async function deleteMangaReviewById(reviewId: string): Promise<void> {
   try {
     await deleteDoc(doc(db, 'mangaReviews', reviewId));
+    knownMangaReviewDocs.delete(reviewId);
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, `mangaReviews/${reviewId}`);
   }

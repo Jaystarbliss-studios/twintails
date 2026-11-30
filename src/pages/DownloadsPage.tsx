@@ -1,6 +1,9 @@
 import React, { useMemo, useState } from 'react';
 import {
   BookOpen,
+  BookText,
+  ChevronDown,
+  ChevronUp,
   Download,
   Film,
   HardDrive,
@@ -11,10 +14,20 @@ import {
   X,
 } from 'lucide-react';
 import { useOffline } from '../context/OfflineContext';
+import type { OfflineNovelChapterRecord } from '../lib/offlineStorage';
 import { formatOfflineBytes } from '../utils/offlineManifestLogic';
 
 interface DownloadsPageProps {
   onNavigate: (path: string) => void;
+}
+
+interface GroupedOfflineNovel {
+  novelSlug: string;
+  novelTitle: string;
+  author: string;
+  coverUrl: string;
+  chapters: OfflineNovelChapterRecord[];
+  totalBytes: number;
 }
 
 export function DownloadsPage({ onNavigate }: DownloadsPageProps) {
@@ -27,22 +40,58 @@ export function DownloadsPage({ onNavigate }: DownloadsPageProps) {
     requirePWAForOffline,
     offlineEpisodes,
     offlineChapters,
+    offlineNovelChapters,
     storageSummary,
     activeDownloads,
     removeOfflineEpisode,
     removeOfflineChapter,
+    removeOfflineNovelChapter,
+    removeOfflineNovelBook,
     cancelOfflineDownload,
     clearAllOfflineDownloads,
   } = useOffline();
 
-  const [tab, setTab] = useState<'episodes' | 'manga'>('episodes');
+  const [tab, setTab] = useState<'episodes' | 'manga' | 'novels'>('episodes');
   const [confirmClearAll, setConfirmClearAll] = useState(false);
+  const [expandedNovelSlugs, setExpandedNovelSlugs] = useState<Record<string, boolean>>({});
 
   const activeList = useMemo(() => Object.values(activeDownloads), [activeDownloads]);
-  const totalSaved = offlineEpisodes.length + offlineChapters.length;
+  const totalSaved =
+    offlineEpisodes.length + offlineChapters.length + offlineNovelChapters.length;
 
-  const handleOpenEpisodeOffline = (animeSlug: string, episodeId: string, audioTrack: 'sub' | 'dub', title: string) => {
-    const targetUrl = `/watch/${encodeURIComponent(animeSlug)}/${encodeURIComponent(episodeId)}?offline=1&audio=${audioTrack}`;
+  const groupedNovels = useMemo<GroupedOfflineNovel[]>(() => {
+    const map = new Map<string, GroupedOfflineNovel>();
+    for (const ch of offlineNovelChapters) {
+      const existing = map.get(ch.novelSlug);
+      if (existing) {
+        existing.chapters.push(ch);
+        existing.totalBytes += ch.totalBytes || 0;
+      } else {
+        map.set(ch.novelSlug, {
+          novelSlug: ch.novelSlug,
+          novelTitle: ch.novelTitle,
+          author: ch.author,
+          coverUrl: ch.coverUrl,
+          chapters: [ch],
+          totalBytes: ch.totalBytes || 0,
+        });
+      }
+    }
+    return Array.from(map.values()).map((book) => ({
+      ...book,
+      chapters: book.chapters.sort((a, b) => a.chapterNumber - b.chapterNumber),
+    }));
+  }, [offlineNovelChapters]);
+
+  const handleOpenEpisodeOffline = (
+    animeSlug: string,
+    episodeId: string,
+    audioTrack: 'sub' | 'dub',
+    title: string
+  ) => {
+    const targetUrl = `/watch/${encodeURIComponent(animeSlug)}/${encodeURIComponent(
+      episodeId
+    )}?offline=1&audio=${audioTrack}`;
     if (
       !requirePWAForOffline(
         `Install the TwinTails app to watch "${title}" offline inside the app.`,
@@ -54,8 +103,35 @@ export function DownloadsPage({ onNavigate }: DownloadsPageProps) {
     onNavigate(targetUrl);
   };
 
-  const handleOpenChapterOffline = (mangaSlug: string, chapterId: string, title: string) => {
-    const targetUrl = `/read/${encodeURIComponent(mangaSlug)}/${encodeURIComponent(chapterId)}?offline=1`;
+  const handleOpenChapterOffline = (
+    mangaSlug: string,
+    chapterId: string,
+    title: string
+  ) => {
+    const targetUrl = `/read/${encodeURIComponent(mangaSlug)}/${encodeURIComponent(
+      chapterId
+    )}?offline=1`;
+    if (
+      !requirePWAForOffline(
+        `Install the TwinTails app to read "${title}" offline inside the app.`,
+        () => onNavigate(targetUrl)
+      )
+    ) {
+      return;
+    }
+    onNavigate(targetUrl);
+  };
+
+  const handleOpenNovelOffline = (
+    novelSlug: string,
+    chapterId: string,
+    sourceId: string,
+    title: string
+  ) => {
+    const srcPart = sourceId ? `&source=${encodeURIComponent(sourceId)}` : '';
+    const targetUrl = `/read-novel/${encodeURIComponent(novelSlug)}/${encodeURIComponent(
+      chapterId
+    )}?offline=1${srcPart}`;
     if (
       !requirePWAForOffline(
         `Install the TwinTails app to read "${title}" offline inside the app.`,
@@ -89,7 +165,8 @@ export function DownloadsPage({ onNavigate }: DownloadsPageProps) {
             <p className="text-xs sm:text-sm text-slate-400">
               Stored locally on your device ({formatOfflineBytes(storageSummary.totalOfflineBytes)} used ·{' '}
               {storageSummary.episodeCount} episode{storageSummary.episodeCount === 1 ? '' : 's'} ·{' '}
-              {storageSummary.mangaChapterCount} manga chapter{storageSummary.mangaChapterCount === 1 ? '' : 's'})
+              {storageSummary.mangaChapterCount} manga ch. ·{' '}
+              {storageSummary.novelChapterCount} novel ch.)
             </p>
           </div>
 
@@ -141,7 +218,7 @@ export function DownloadsPage({ onNavigate }: DownloadsPageProps) {
                   Install the TwinTails App to Watch &amp; Read Offline
                 </h2>
                 <p className="text-xs text-slate-300 leading-relaxed max-w-xl">
-                  Offline anime episodes and manga chapters require the installed TwinTails app so your device keeps cached segments and pages ready without internet access.
+                  Offline anime episodes, manga chapters, and novels require the installed TwinTails app so your device keeps cached segments and chapters ready without internet access.
                 </p>
               </div>
             </div>
@@ -152,7 +229,7 @@ export function DownloadsPage({ onNavigate }: DownloadsPageProps) {
                   void installPWA();
                 } else {
                   openPWAGate(
-                    'Install the TwinTails app on your device to save and enjoy anime episodes and manga chapters offline.'
+                    'Install the TwinTails app on your device to save and enjoy anime, manga, and novels offline.'
                   );
                 }
               }}
@@ -231,6 +308,18 @@ export function DownloadsPage({ onNavigate }: DownloadsPageProps) {
           >
             <BookOpen className="w-4 h-4" />
             <span>Manga ({offlineChapters.length})</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setTab('novels')}
+            className={`inline-flex items-center gap-2 pb-2.5 px-0.5 bg-transparent border-0 border-b-2 text-sm font-medium transition-colors cursor-pointer ${
+              tab === 'novels'
+                ? 'border-madder-500 text-white font-semibold'
+                : 'border-transparent text-slate-400 hover:text-white'
+            }`}
+          >
+            <BookText className="w-4 h-4" />
+            <span>Novels ({offlineNovelChapters.length})</span>
           </button>
         </div>
 
@@ -315,84 +404,238 @@ export function DownloadsPage({ onNavigate }: DownloadsPageProps) {
               ))}
             </div>
           )
-        ) : offlineChapters.length === 0 ? (
+        ) : tab === 'manga' ? (
+          offlineChapters.length === 0 ? (
+            <div className="py-16 text-center space-y-3">
+              <BookOpen className="w-10 h-10 text-slate-600 mx-auto" />
+              <p className="text-sm font-semibold text-white">No offline manga chapters saved yet</p>
+              <p className="text-xs text-slate-400 max-w-md mx-auto">
+                Open any manga series or reader and tap <strong className="text-slate-200">Save Offline</strong> on a chapter to read it anywhere without internet.
+              </p>
+              {isOnline && (
+                <button
+                  type="button"
+                  onClick={() => onNavigate('/manga')}
+                  className="mt-2 inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-madder-600 hover:bg-madder-500 text-xs font-semibold text-white cursor-pointer"
+                >
+                  Browse Manga
+                </button>
+              )}
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+              {offlineChapters.map((ch) => (
+                <div
+                  key={ch.id}
+                  className="rounded-xl border border-white/[0.08] bg-[#0D0E16] p-3.5 flex items-center gap-3.5"
+                >
+                  <div className="w-16 h-22 rounded-lg overflow-hidden bg-[#141624] shrink-0">
+                    {ch.coverImage ? (
+                      <img
+                        src={ch.coverImage}
+                        alt={ch.mangaTitle}
+                        referrerPolicy="no-referrer"
+                        className="w-full h-full object-cover"
+                      />
+                    ) : (
+                      <div className="w-full h-full flex items-center justify-center text-slate-600">
+                        <BookOpen className="w-5 h-5" />
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <h3 className="text-sm font-semibold text-white truncate">{ch.mangaTitle}</h3>
+                    <p className="text-xs text-slate-300 truncate">
+                      Chapter {ch.chapterNumber}
+                      {ch.chapterTitle && ch.chapterTitle !== `Chapter ${ch.chapterNumber}`
+                        ? ` — ${ch.chapterTitle}`
+                        : ''}
+                    </p>
+                    <p className="text-[11px] font-mono text-slate-400">
+                      {ch.pageCount} pages · {formatOfflineBytes(ch.totalBytes)}
+                    </p>
+                    <div className="pt-1.5 flex items-center gap-3">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          handleOpenChapterOffline(
+                            ch.mangaSlug,
+                            ch.chapterId,
+                            `${ch.mangaTitle} Ch. ${ch.chapterNumber}`
+                          )
+                        }
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-madder-600 hover:bg-madder-500 text-xs font-semibold text-white cursor-pointer"
+                      >
+                        <BookOpen className="w-3.5 h-3.5" />
+                        <span>Read Offline</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void removeOfflineChapter(ch.id)}
+                        aria-label={`Remove ${ch.mangaTitle} Chapter ${ch.chapterNumber}`}
+                        className="p-1.5 bg-transparent border-0 text-slate-400 hover:text-rose-400 cursor-pointer"
+                        title="Remove from device"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )
+        ) : groupedNovels.length === 0 ? (
           <div className="py-16 text-center space-y-3">
-            <BookOpen className="w-10 h-10 text-slate-600 mx-auto" />
-            <p className="text-sm font-semibold text-white">No offline manga chapters saved yet</p>
+            <BookText className="w-10 h-10 text-slate-600 mx-auto" />
+            <p className="text-sm font-semibold text-white">No offline novels saved yet</p>
             <p className="text-xs text-slate-400 max-w-md mx-auto">
-              Open any manga series or reader and tap <strong className="text-slate-200">Save Offline</strong> on a chapter to read it anywhere without internet.
+              Open any novel and download chapters in 100-chapter packs or individually to read completely offline.
             </p>
             {isOnline && (
               <button
                 type="button"
-                onClick={() => onNavigate('/manga')}
+                onClick={() => onNavigate('/novels')}
                 className="mt-2 inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-madder-600 hover:bg-madder-500 text-xs font-semibold text-white cursor-pointer"
               >
-                Browse Manga
+                Browse Novels
               </button>
             )}
           </div>
         ) : (
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-            {offlineChapters.map((ch) => (
-              <div
-                key={ch.id}
-                className="rounded-xl border border-white/[0.08] bg-[#0D0E16] p-3.5 flex items-center gap-3.5"
-              >
-                <div className="w-16 h-22 rounded-lg overflow-hidden bg-[#141624] shrink-0">
-                  {ch.coverImage ? (
-                    <img
-                      src={ch.coverImage}
-                      alt={ch.mangaTitle}
-                      referrerPolicy="no-referrer"
-                      className="w-full h-full object-cover"
-                    />
-                  ) : (
-                    <div className="w-full h-full flex items-center justify-center text-slate-600">
-                      <BookOpen className="w-5 h-5" />
+          <div className="space-y-4">
+            {groupedNovels.map((book) => {
+              const first = book.chapters[0];
+              const last = book.chapters[book.chapters.length - 1];
+              const expanded = Boolean(expandedNovelSlugs[book.novelSlug]);
+
+              return (
+                <div
+                  key={book.novelSlug}
+                  className="rounded-xl border border-white/[0.08] bg-[#0D0E16] overflow-hidden"
+                >
+                  <div className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                    <div className="flex items-center gap-3.5 min-w-0">
+                      <div className="w-14 h-20 rounded-lg overflow-hidden bg-[#141624] shrink-0">
+                        {book.coverUrl ? (
+                          <img
+                            src={book.coverUrl}
+                            alt={book.novelTitle}
+                            referrerPolicy="no-referrer"
+                            className="w-full h-full object-cover"
+                          />
+                        ) : (
+                          <div className="w-full h-full flex items-center justify-center text-slate-600">
+                            <BookText className="w-5 h-5" />
+                          </div>
+                        )}
+                      </div>
+                      <div className="min-w-0 space-y-1">
+                        <h3 className="text-sm sm:text-base font-semibold text-white truncate">
+                          {book.novelTitle}
+                        </h3>
+                        <p className="text-xs text-slate-400 truncate">
+                          {book.author ? `${book.author} · ` : ''}
+                          Ch. {first.chapterNumber}–{last.chapterNumber}
+                        </p>
+                        <p className="text-[11px] font-mono text-slate-400">
+                          {book.chapters.length} chapter{book.chapters.length === 1 ? '' : 's'} saved ·{' '}
+                          {formatOfflineBytes(book.totalBytes)}
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          handleOpenNovelOffline(
+                            book.novelSlug,
+                            first.chapterId,
+                            first.sourceId,
+                            `${book.novelTitle} Ch. ${first.chapterNumber}`
+                          )
+                        }
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-madder-600 hover:bg-madder-500 text-xs font-semibold text-white cursor-pointer"
+                      >
+                        <BookOpen className="w-3.5 h-3.5" />
+                        <span>Read Offline</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setExpandedNovelSlugs((prev) => ({
+                            ...prev,
+                            [book.novelSlug]: !prev[book.novelSlug],
+                          }))
+                        }
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-white/10 bg-white/[0.04] hover:bg-white/[0.08] text-xs font-medium text-slate-200 cursor-pointer"
+                      >
+                        <span>Chapters</span>
+                        {expanded ? (
+                          <ChevronUp className="w-3.5 h-3.5" />
+                        ) : (
+                          <ChevronDown className="w-3.5 h-3.5" />
+                        )}
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => void removeOfflineNovelBook(book.novelSlug)}
+                        aria-label={`Remove all offline chapters for ${book.novelTitle}`}
+                        title="Remove entire novel from device"
+                        className="p-1.5 bg-transparent border-0 text-slate-400 hover:text-rose-400 cursor-pointer"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </div>
+                  </div>
+
+                  {expanded && (
+                    <div className="border-t border-white/[0.08] divide-y divide-white/[0.05] max-h-72 overflow-y-auto px-4 bg-[#090A10]">
+                      {book.chapters.map((ch) => (
+                        <div
+                          key={ch.id}
+                          className="py-2.5 flex items-center justify-between gap-3 text-xs"
+                        >
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handleOpenNovelOffline(
+                                ch.novelSlug,
+                                ch.chapterId,
+                                ch.sourceId,
+                                `${ch.novelTitle} Ch. ${ch.chapterNumber}`
+                              )
+                            }
+                            className="min-w-0 flex-1 text-left bg-transparent border-0 p-0 text-slate-200 hover:text-madder-300 cursor-pointer truncate"
+                          >
+                            <span className="font-mono font-semibold text-white mr-2">
+                              Ch. {ch.chapterNumber}
+                            </span>
+                            <span className="text-slate-400">{ch.chapterTitle}</span>
+                          </button>
+                          <div className="flex items-center gap-3 shrink-0">
+                            <span className="text-[11px] font-mono text-slate-500">
+                              {formatOfflineBytes(ch.totalBytes)}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => void removeOfflineNovelChapter(ch.id)}
+                              aria-label={`Remove ${ch.novelTitle} Chapter ${ch.chapterNumber}`}
+                              className="p-1 bg-transparent border-0 text-slate-500 hover:text-rose-400 cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                      ))}
                     </div>
                   )}
                 </div>
-
-                <div className="min-w-0 flex-1 space-y-1">
-                  <h3 className="text-sm font-semibold text-white truncate">{ch.mangaTitle}</h3>
-                  <p className="text-xs text-slate-300 truncate">
-                    Chapter {ch.chapterNumber}
-                    {ch.chapterTitle && ch.chapterTitle !== `Chapter ${ch.chapterNumber}`
-                      ? ` — ${ch.chapterTitle}`
-                      : ''}
-                  </p>
-                  <p className="text-[11px] font-mono text-slate-400">
-                    {ch.pageCount} pages · {formatOfflineBytes(ch.totalBytes)}
-                  </p>
-                  <div className="pt-1.5 flex items-center gap-3">
-                    <button
-                      type="button"
-                      onClick={() =>
-                        handleOpenChapterOffline(
-                          ch.mangaSlug,
-                          ch.chapterId,
-                          `${ch.mangaTitle} Ch. ${ch.chapterNumber}`
-                        )
-                      }
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-madder-600 hover:bg-madder-500 text-xs font-semibold text-white cursor-pointer"
-                    >
-                      <BookOpen className="w-3.5 h-3.5" />
-                      <span>Read Offline</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void removeOfflineChapter(ch.id)}
-                      aria-label={`Remove ${ch.mangaTitle} Chapter ${ch.chapterNumber}`}
-                      className="p-1.5 bg-transparent border-0 text-slate-400 hover:text-rose-400 cursor-pointer"
-                      title="Remove from device"
-                    >
-                      <Trash2 className="w-4 h-4" />
-                    </button>
-                  </div>
-                </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </div>

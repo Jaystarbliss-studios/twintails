@@ -1,8 +1,9 @@
 import React, { useMemo, useState } from 'react';
-import { BookOpen, Bookmark, FolderPlus, Heart, Play, Trash2, Tv } from 'lucide-react';
+import { BookOpen, BookText, Bookmark, FolderPlus, Heart, Play, Trash2, Tv } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useLibrary } from '../context/LibraryContext';
 import { useManga } from '../context/MangaContext';
+import { useNovel } from '../context/NovelContext';
 import { MangaPosterCard } from '../components/MangaPosterCard';
 import type { WatchlistStatus } from '../types/anime';
 import type { Manga, MangaLibraryStatus } from '../types/manga';
@@ -58,16 +59,32 @@ export function MyListPage({ onNavigate }: MyListPageProps) {
     fetchOrGetMangaBySlug,
   } = useManga();
 
-  const [activeMediaSection, setActiveMediaSection] = useState<'anime' | 'manga'>('anime');
+  const {
+    novelCatalog,
+    novelLibrary,
+    novelProgress,
+    toggleFavorite: toggleFavoriteNovel,
+    removeFromLibrary: removeNovelFromLibrary,
+  } = useNovel();
+
+  const [activeMediaSection, setActiveMediaSection] = useState<'anime' | 'manga' | 'novels'>('anime');
   const [activeTab, setActiveTab] = useState<ListTab>('all');
   const [activeMangaTab, setActiveMangaTab] = useState<MangaTab>('all');
   const [collectionDrafts, setCollectionDrafts] = useState<Record<string, string>>({});
   const [editingCollectionId, setEditingCollectionId] = useState<string | null>(null);
 
+  const attemptedAnimeHydrationRef = React.useRef<Set<string>>(new Set());
+  const attemptedMangaHydrationRef = React.useRef<Set<string>>(new Set());
+
   React.useEffect(() => {
     const animeMap = new Map(allKnownAnime.map((a) => [a.id, a]));
     for (const entry of watchlist) {
-      if (!animeMap.has(entry.animeId) && entry.animeId.startsWith('anilist-')) {
+      if (
+        !animeMap.has(entry.animeId) &&
+        entry.animeId.startsWith('anilist-') &&
+        !attemptedAnimeHydrationRef.current.has(entry.animeId)
+      ) {
+        attemptedAnimeHydrationRef.current.add(entry.animeId);
         void fetchOrGetAnimeBySlug(entry.animeId);
       }
     }
@@ -76,7 +93,12 @@ export function MyListPage({ onNavigate }: MyListPageProps) {
   React.useEffect(() => {
     const mMap = new Map(allKnownManga.map((m) => [m.id, m]));
     for (const entry of mangaLibrary) {
-      if (!mMap.has(entry.mangaId) && entry.mangaId.startsWith('anilist-')) {
+      if (
+        !mMap.has(entry.mangaId) &&
+        entry.mangaId.startsWith('anilist-') &&
+        !attemptedMangaHydrationRef.current.has(entry.mangaId)
+      ) {
+        attemptedMangaHydrationRef.current.add(entry.mangaId);
         void fetchOrGetMangaBySlug(entry.mangaId);
       }
     }
@@ -124,6 +146,19 @@ export function MyListPage({ onNavigate }: MyListPageProps) {
     return entriesWithManga.filter((x) => x.entry.status === activeMangaTab);
   }, [entriesWithManga, activeMangaTab]);
 
+  // Novel Entries
+  const entriesWithNovels = useMemo(() => {
+    const map = new Map(novelCatalog.map((n) => [n.id, n]));
+    return Object.values(novelLibrary)
+      .filter((entry) => entry.isBookmarked || entry.isFavorite || Boolean(entry.status))
+      .map((entry) => ({ entry, novel: map.get(entry.novelId) }))
+      .filter(
+        (pair): pair is { entry: typeof pair.entry; novel: NonNullable<typeof pair.novel> } =>
+          Boolean(pair.novel)
+      )
+      .sort((a, b) => b.entry.updatedAt - a.entry.updatedAt);
+  }, [novelCatalog, novelLibrary]);
+
   if (!loading && !firebaseUser) {
     return (
       <main className="min-h-screen bg-[#07070B] pt-28 pb-20 px-4">
@@ -165,12 +200,13 @@ export function MyListPage({ onNavigate }: MyListPageProps) {
               My Saved Library
             </h1>
             <p className="text-sm text-slate-400 mt-1">
-              {entriesWithAnime.length} anime saved · {entriesWithManga.length} manga titles in library
+              {entriesWithAnime.length} anime saved · {entriesWithManga.length} manga titles ·{' '}
+              {entriesWithNovels.length} novels in library
             </p>
           </div>
 
-          {/* Media Switcher: Anime vs Manga */}
-          <div className="flex items-center gap-5 self-start sm:self-auto">
+          {/* Media Switcher: Anime vs Manga vs Novels */}
+          <div className="flex flex-wrap items-center gap-5 self-start sm:self-auto">
             <button
               type="button"
               onClick={() => setActiveMediaSection('anime')}
@@ -195,13 +231,140 @@ export function MyListPage({ onNavigate }: MyListPageProps) {
               <BookOpen className="w-3.5 h-3.5" />
               <span>Manga Library ({entriesWithManga.length})</span>
             </button>
+            <button
+              type="button"
+              onClick={() => setActiveMediaSection('novels')}
+              className={`inline-flex items-center gap-2 p-0 pb-1 bg-transparent border-0 border-b-2 text-xs sm:text-sm font-semibold transition-colors cursor-pointer ${
+                activeMediaSection === 'novels'
+                  ? 'border-madder-500 text-madder-400'
+                  : 'border-transparent text-slate-300 hover:text-white'
+              }`}
+            >
+              <BookText className="w-3.5 h-3.5" />
+              <span>Novels ({entriesWithNovels.length})</span>
+            </button>
           </div>
         </div>
 
         {/* ========================================================= */}
-        {/* MANGA SECTION                                             */}
+        {/* NOVELS SECTION                                            */}
         {/* ========================================================= */}
-        {activeMediaSection === 'manga' ? (
+        {activeMediaSection === 'novels' ? (
+          <div className="space-y-6">
+            {entriesWithNovels.length === 0 ? (
+              <div className="py-12 text-center space-y-4">
+                <BookText className="w-12 h-12 text-slate-500 mx-auto" />
+                <h2 className="font-display text-xl font-semibold text-white">
+                  No novels in your library yet
+                </h2>
+                <p className="text-sm text-slate-400 max-w-md mx-auto">
+                  Explore the TwinTails Novels library or discover related novels from your favorite anime pages and bookmark them here.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => onNavigate('/novels')}
+                  className="p-0 bg-transparent border-0 text-sm font-semibold text-madder-400 hover:text-madder-300 cursor-pointer"
+                >
+                  Browse Novels
+                </button>
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+                {entriesWithNovels.map(({ entry, novel }) => {
+                  const prog = novelProgress[novel.id];
+                  const firstCh = novel.chapters[0];
+                  return (
+                    <article
+                      key={novel.id}
+                      className="flex gap-4 py-3 border-b border-white/[0.06]"
+                    >
+                      <img
+                        src={novel.coverUrl}
+                        alt={novel.title}
+                        referrerPolicy="no-referrer"
+                        className="w-24 h-34 rounded-xl object-cover shrink-0 cursor-pointer"
+                        onClick={() => onNavigate(`/novel/${novel.slug}`)}
+                      />
+
+                      <div className="flex-1 min-w-0 flex flex-col justify-between gap-2.5">
+                        <div>
+                          <button
+                            type="button"
+                            onClick={() => onNavigate(`/novel/${novel.slug}`)}
+                            className="p-0 bg-transparent border-0 font-display text-base font-semibold text-white hover:text-madder-300 text-left truncate block w-full cursor-pointer"
+                          >
+                            {novel.title}
+                          </button>
+                          <p className="text-xs text-slate-400 font-mono tabular-nums mt-0.5">
+                            {novel.author} · {novel.volumesCount} Vol. · {novel.status}
+                          </p>
+
+                          {prog && (
+                            <div className="mt-2 space-y-1">
+                              <div className="flex items-center justify-between text-[11px] font-mono text-slate-300">
+                                <span>Ch. {prog.chapterNumber}</span>
+                                <span>{prog.scrollPercentage}% read</span>
+                              </div>
+                              <div className="h-1.5 w-full bg-white/10 rounded-full overflow-hidden">
+                                <div
+                                  className="h-full bg-madder-500 rounded-full"
+                                  style={{
+                                    width: `${Math.max(8, prog.scrollPercentage)}%`,
+                                  }}
+                                />
+                              </div>
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-4 pt-1">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (prog?.chapterId) {
+                                onNavigate(`/read-novel/${novel.slug}/${prog.chapterId}`);
+                              } else if (firstCh) {
+                                onNavigate(`/read-novel/${novel.slug}/${firstCh.id}`);
+                              } else {
+                                onNavigate(`/novel/${novel.slug}`);
+                              }
+                            }}
+                            className="inline-flex items-center gap-1.5 p-0 bg-transparent border-0 text-xs font-semibold text-madder-400 hover:text-madder-300 transition-colors cursor-pointer"
+                          >
+                            <BookText className="w-3.5 h-3.5" />
+                            <span>{prog ? `Continue Ch. ${prog.chapterNumber}` : 'Read'}</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => toggleFavoriteNovel(novel.id)}
+                            className={`p-0 bg-transparent border-0 transition-colors cursor-pointer ${
+                              entry.isFavorite
+                                ? 'text-rose-400'
+                                : 'text-slate-400 hover:text-white'
+                            }`}
+                            aria-label="Toggle favourite novel"
+                          >
+                            <Heart className={`w-3.5 h-3.5 ${entry.isFavorite ? 'fill-current' : ''}`} />
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => void removeNovelFromLibrary(novel.id)}
+                            className="p-0 bg-transparent border-0 text-slate-400 hover:text-rose-300 transition-colors ml-auto cursor-pointer"
+                            aria-label="Remove novel from library"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    </article>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        ) : activeMediaSection === 'manga' ? (
           <div className="space-y-6">
             {/* Manga Tabs */}
             <div className="flex flex-wrap items-center gap-x-5 gap-y-2" role="tablist">

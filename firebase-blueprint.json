@@ -10,7 +10,7 @@
         "email": { "type": "string", "format": "email", "minLength": 3, "maxLength": 160 },
         "photoURL": { "type": "string", "maxLength": 60000 },
         "bio": { "type": "string", "maxLength": 300 },
-        "preferredQuality": { "type": "string", "enum": ["1080p", "720p", "480p"] },
+        "preferredQuality": { "type": "string", "enum": ["auto", "1080p", "720p", "480p", "360p", "240p"] },
         "autoPlayNext": { "type": "boolean" },
         "accountStatus": { "type": "string", "enum": ["active", "suspended"] },
         "createdAt": { "type": "string", "format": "date-time" },
@@ -90,10 +90,14 @@
         "url1080p": { "type": "string", "maxLength": 500 },
         "url720p": { "type": "string", "maxLength": 500 },
         "url480p": { "type": "string", "maxLength": 500 },
+        "url360p": { "type": "string", "maxLength": 500 },
+        "url240p": { "type": "string", "maxLength": 500 },
         "embedUrl": { "type": "string", "maxLength": 500 },
         "dubUrl1080p": { "type": "string", "maxLength": 500 },
         "dubUrl720p": { "type": "string", "maxLength": 500 },
         "dubUrl480p": { "type": "string", "maxLength": 500 },
+        "dubUrl360p": { "type": "string", "maxLength": 500 },
+        "dubUrl240p": { "type": "string", "maxLength": 500 },
         "dubEmbedUrl": { "type": "string", "maxLength": 500 },
         "licenseNote": { "type": "string", "maxLength": 240 },
         "updatedBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
@@ -110,6 +114,7 @@
         "slug": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "anilistId": { "type": "integer" },
         "linkedMangaSlug": { "type": "string", "maxLength": 128 },
+        "linkedNovelSlug": { "type": "string", "maxLength": 128 },
         "title": { "type": "string", "minLength": 1, "maxLength": 160 },
         "alternativeTitle": { "type": "string", "maxLength": 160 },
         "synopsis": { "type": "string", "maxLength": 2000 },
@@ -154,6 +159,7 @@
         "slug": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "anilistId": { "type": "integer" },
         "linkedAnimeSlug": { "type": "string", "maxLength": 128 },
+        "linkedNovelSlug": { "type": "string", "maxLength": 128 },
         "title": { "type": "string", "minLength": 1, "maxLength": 160 },
         "alternativeTitle": { "type": "string", "maxLength": 160 },
         "author": { "type": "string", "minLength": 1, "maxLength": 120 },
@@ -287,6 +293,106 @@
       },
       "required": ["mangaId", "userId", "authorName", "authorPhoto", "rating", "title", "body", "createdAt", "updatedAt"]
     },
+    "NovelLibraryEntry": {
+      "title": "NovelLibraryEntry",
+      "description": "User saved light novel library status, bookmark state, and favorite toggle.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "novelId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "status": { "type": "string", "enum": ["reading", "plan_to_read", "completed", "on_hold", "dropped"] },
+        "isBookmarked": { "type": "boolean" },
+        "isFavorite": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "novelId", "status", "isBookmarked", "isFavorite", "updatedAt"]
+    },
+    "NovelReadingProgressEntry": {
+      "title": "NovelReadingProgressEntry",
+      "description": "User latest reading position, scroll percentage, and completed chapter markers for a light novel.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "novelId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "novelSlug": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "chapterId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "chapterNumber": { "type": "integer" },
+        "chapterTitle": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "scrollPercentage": { "type": "integer" },
+        "paragraphIndex": { "type": "integer" },
+        "completedChapterIds": { "type": "array", "items": { "type": "string" } },
+        "lastReadAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "novelId", "novelSlug", "chapterId", "chapterNumber", "chapterTitle", "scrollPercentage", "paragraphIndex", "completedChapterIds", "lastReadAt"]
+    },
+    "DailyAllowanceEntry": {
+      "title": "DailyAllowanceEntry",
+      "description": "Per-user daily free anime episode allowance record keyed by viewing day YYYY-MM-DD (8:00 AM WAT reset).",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "dayKey": { "type": "string", "minLength": 8, "maxLength": 16 },
+        "startedEpisodeKeys": { "type": "array", "items": { "type": "string" } },
+        "usedCount": { "type": "integer" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "dayKey", "startedEpisodeKeys", "usedCount", "updatedAt"]
+    },
+    "StudentVerificationRequest": {
+      "title": "StudentVerificationRequest",
+      "description": "Jaystarbliss Studios student verification request for unlimited daily anime access.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "minLength": 3, "maxLength": 160 },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "fullName": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "studentIdOrCohort": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "verificationNote": { "type": "string", "maxLength": 600 },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+        "reviewedBy": { "type": "string", "maxLength": 128 },
+        "reviewNote": { "type": "string", "maxLength": 300 },
+        "submittedAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "displayName", "fullName", "studentIdOrCohort", "verificationNote", "status", "reviewedBy", "reviewNote", "submittedAt", "updatedAt"]
+    },
+    "VerifiedStudentBadge": {
+      "title": "VerifiedStudentBadge",
+      "description": "Admin-managed verified Jaystarbliss Studios student registry granting unlimited daily anime access.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "minLength": 3, "maxLength": 160 },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "studentIdOrCohort": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "grantedBy": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "grantedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "displayName", "studentIdOrCohort", "grantedBy", "grantedAt"]
+    },
+    "PremiumApplicationEntry": {
+      "title": "PremiumApplicationEntry",
+      "description": "Premium membership application and Stripe checkout readiness record.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "minLength": 3, "maxLength": 160 },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "countryCode": { "type": "string", "minLength": 2, "maxLength": 8 },
+        "currency": { "type": "string", "minLength": 3, "maxLength": 8 },
+        "amountFormatted": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "amountMinor": { "type": "integer" },
+        "paymentProvider": { "type": "string", "enum": ["stripe"] },
+        "paymentStatus": { "type": "string", "enum": ["application_submitted", "checkout_pending", "active", "cancelled"] },
+        "stripeSessionId": { "type": "string", "maxLength": 160 },
+        "note": { "type": "string", "maxLength": 400 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "uid", "email", "displayName", "countryCode", "currency", "amountFormatted", "amountMinor", "paymentProvider", "paymentStatus", "stripeSessionId", "note", "createdAt", "updatedAt"]
+    },
     "SiteCatalogSettings": {
       "title": "SiteCatalogSettings",
       "description": "Platform-wide managed genre list configured by admins.",
@@ -384,6 +490,30 @@
     "/users/{userId}/readingHistory/{chapterKey}": {
       "schema": { "$ref": "#/entities/MangaReadingHistoryEntry" },
       "description": "Per-chapter manga reading history and completion status."
+    },
+    "/users/{userId}/novelLibrary/{novelId}": {
+      "schema": { "$ref": "#/entities/NovelLibraryEntry" },
+      "description": "Personal light novel library statuses, bookmark flags, and favorites."
+    },
+    "/users/{userId}/novelProgress/{novelId}": {
+      "schema": { "$ref": "#/entities/NovelReadingProgressEntry" },
+      "description": "Latest read chapter, scroll percentage, and completed chapter IDs per light novel."
+    },
+    "/users/{userId}/dailyAllowance/{dayKey}": {
+      "schema": { "$ref": "#/entities/DailyAllowanceEntry" },
+      "description": "Daily free anime episode allowance tracking keyed by viewing day YYYY-MM-DD (8:00 AM WAT reset)."
+    },
+    "/studentVerifications/{userId}": {
+      "schema": { "$ref": "#/entities/StudentVerificationRequest" },
+      "description": "Jaystarbliss Studios student verification applications reviewed by admins."
+    },
+    "/verifiedStudents/{userId}": {
+      "schema": { "$ref": "#/entities/VerifiedStudentBadge" },
+      "description": "Verified Jaystarbliss Studios student registry granting unlimited daily anime access."
+    },
+    "/premiumApplications/{applicationId}": {
+      "schema": { "$ref": "#/entities/PremiumApplicationEntry" },
+      "description": "Premium membership applications and Stripe checkout status tracking."
     },
     "/reviews/{reviewId}": {
       "schema": { "$ref": "#/entities/AnimeReview" },

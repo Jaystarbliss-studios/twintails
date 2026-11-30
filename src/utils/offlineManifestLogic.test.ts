@@ -1,21 +1,28 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  GUEST_WATCH_CUTOFF_SECONDS,
   IDB_MANIFEST_URI,
+  NOVEL_BATCH_SIZE,
   buildMangaPageStorageKey,
+  buildNovelBatchDownloadKey,
+  buildNovelChapterBatches,
   buildOfflineChapterKey,
   buildOfflineEpisodeKey,
+  buildOfflineNovelChapterKey,
   buildSegmentStorageKey,
   formatOfflineBytes,
+  isGuestChapterAllowedOnline,
   isMasterHlsPlaylist,
   parseIdbMediaUri,
   parseMasterHlsVariants,
   pickPreferredMasterVariant,
   rewriteMediaPlaylistForOffline,
+  shouldRequireGuestWatchSignIn,
 } from './offlineManifestLogic';
 
 describe('offlineManifestLogic', () => {
-  it('builds deterministic IndexedDB storage keys for episodes, segments, and manga chapters', () => {
+  it('builds deterministic IndexedDB storage keys for episodes, segments, manga chapters, and novel chapters', () => {
     const epKey = buildOfflineEpisodeKey('frieren', 'frieren-s1-ep1', 'sub');
     assert.equal(epKey, 'ep::frieren::frieren-s1-ep1::sub');
     assert.equal(buildSegmentStorageKey(epKey, 'seg', 4), 'ep::frieren::frieren-s1-ep1::sub::seg::4');
@@ -23,6 +30,121 @@ describe('offlineManifestLogic', () => {
     const chKey = buildOfflineChapterKey('berserk', 'ch-1');
     assert.equal(chKey, 'ch::berserk::ch-1');
     assert.equal(buildMangaPageStorageKey(chKey, 12), 'ch::berserk::ch-1::page::12');
+
+    assert.equal(buildOfflineNovelChapterKey('shadow-slave', 'ch-42'), 'novel::shadow-slave::ch-42');
+    assert.equal(buildNovelBatchDownloadKey('shadow-slave', 1), 'novel_batch::shadow-slave::1');
+  });
+
+  it('groups novel chapters into deterministic 100-chapter download batches', () => {
+    assert.equal(NOVEL_BATCH_SIZE, 100);
+    const chapters = Array.from({ length: 250 }, (_, idx) => ({
+      id: `ch-${250 - idx}`,
+      number: 250 - idx,
+    }));
+    const batches = buildNovelChapterBatches(chapters, 100);
+    assert.equal(batches.length, 3);
+    assert.equal(batches[0].label, 'Ch. 1–100');
+    assert.equal(batches[0].chapters.length, 100);
+    assert.equal(batches[1].label, 'Ch. 101–200');
+    assert.equal(batches[1].chapters.length, 100);
+    assert.equal(batches[2].label, 'Ch. 201–250');
+    assert.equal(batches[2].chapters.length, 50);
+  });
+
+  it('enforces the 5-minute guest video sign-in gate only for online non-saved playback', () => {
+    assert.equal(GUEST_WATCH_CUTOFF_SECONDS, 300);
+
+    // Before 5 minutes -> allowed
+    assert.equal(
+      shouldRequireGuestWatchSignIn({
+        isAuthenticated: false,
+        isOnline: true,
+        isPlayingSavedOffline: false,
+        currentTimeSeconds: 299.5,
+      }),
+      false
+    );
+
+    // At 5 minutes online as guest -> require sign in
+    assert.equal(
+      shouldRequireGuestWatchSignIn({
+        isAuthenticated: false,
+        isOnline: true,
+        isPlayingSavedOffline: false,
+        currentTimeSeconds: 300,
+      }),
+      true
+    );
+
+    // Signed-in users never hit guest gate
+    assert.equal(
+      shouldRequireGuestWatchSignIn({
+        isAuthenticated: true,
+        isOnline: true,
+        isPlayingSavedOffline: false,
+        currentTimeSeconds: 900,
+      }),
+      false
+    );
+
+    // Offline / saved offline video works without signing in
+    assert.equal(
+      shouldRequireGuestWatchSignIn({
+        isAuthenticated: false,
+        isOnline: false,
+        isPlayingSavedOffline: true,
+        currentTimeSeconds: 900,
+      }),
+      false
+    );
+    assert.equal(
+      shouldRequireGuestWatchSignIn({
+        isAuthenticated: false,
+        isOnline: true,
+        isPlayingSavedOffline: true,
+        currentTimeSeconds: 900,
+      }),
+      false
+    );
+  });
+
+  it('enforces the Chapter-1 online limit for guests while permitting saved offline chapters without sign-in', () => {
+    assert.equal(
+      isGuestChapterAllowedOnline({
+        isAuthenticated: false,
+        isOnline: true,
+        isSavedOffline: false,
+        chapterNumber: 1,
+      }),
+      true
+    );
+    assert.equal(
+      isGuestChapterAllowedOnline({
+        isAuthenticated: false,
+        isOnline: true,
+        isSavedOffline: false,
+        chapterNumber: 2,
+      }),
+      false
+    );
+    assert.equal(
+      isGuestChapterAllowedOnline({
+        isAuthenticated: true,
+        isOnline: true,
+        isSavedOffline: false,
+        chapterNumber: 120,
+      }),
+      true
+    );
+    assert.equal(
+      isGuestChapterAllowedOnline({
+        isAuthenticated: false,
+        isOnline: false,
+        isSavedOffline: true,
+        chapterNumber: 75,
+      }),
+      true
+    );
   });
 
   it('parses master HLS playlists and selects the preferred quality variant', () => {

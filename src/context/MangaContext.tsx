@@ -14,6 +14,9 @@ import {
   deleteMangaChapterById,
   deleteMangaReview,
   deleteMangaReviewById,
+  fetchMangaCatalogOverridesCached,
+  fetchMangaChaptersCached,
+  fetchMangaPagesCached,
   removeMangaLibraryEntry,
   saveMangaCatalogItem,
   saveMangaChapterWithPages,
@@ -96,6 +99,7 @@ interface MangaContextValue {
     currentPage: number;
     totalPages: number;
     chapterCompleted?: boolean;
+    forceRemote?: boolean;
   }) => Promise<void>;
   markChapterRead: (mangaId: string, chapterId: string) => Promise<void>;
   saveAdminManga: (manga: Manga) => Promise<void>;
@@ -115,15 +119,18 @@ interface MangaContextValue {
 const MangaContext = createContext<MangaContextValue | null>(null);
 
 export function MangaProvider({ children }: { children: React.ReactNode }) {
-  const { firebaseUser, profile: userProfile } = useAuth();
+  const { firebaseUser, isAdmin, profile: userProfile } = useAuth();
   const { notify } = useLibrary();
 
   const [mangaOverrides, setMangaOverrides] = useState<Manga[]>([]);
   const [adminChapters, setAdminChapters] = useState<MangaChapter[]>([]);
   const [adminPages, setAdminPages] = useState<MangaPage[]>([]);
   const [liveChaptersByManga, setLiveChaptersByManga] = useState<Record<string, MangaChapter[]>>({});
+  const liveChaptersByMangaRef = useRef<Record<string, MangaChapter[]>>(liveChaptersByManga);
+  liveChaptersByMangaRef.current = liveChaptersByManga;
   const [loadingLiveChaptersMap, setLoadingLiveChaptersMap] = useState<Record<string, boolean>>({});
   const liveFetchInFlightRef = useRef<Record<string, Promise<MangaChapter[]>>>({});
+  const lastRemoteReadingSyncRef = useRef<Record<string, number>>({});
   const [cachedExternalManga, setCachedExternalManga] = useState<Record<string, Manga>>(() => {
     try {
       const raw = localStorage.getItem(CACHED_ANILIST_MANGA_KEY);
@@ -176,6 +183,10 @@ export function MangaProvider({ children }: { children: React.ReactNode }) {
 
   const updateReaderSettings = useCallback((updates: Partial<ReaderSettings>) => {
     setReaderSettings((prev) => {
+      const hasChange = (Object.keys(updates) as Array<keyof ReaderSettings>).some(
+        (key) => updates[key] !== undefined && updates[key] !== prev[key]
+      );
+      if (!hasChange) return prev;
       const next = { ...prev, ...updates };
       try {
         localStorage.setItem(READER_SETTINGS_STORAGE_KEY, JSON.stringify(next));
@@ -186,38 +197,51 @@ export function MangaProvider({ children }: { children: React.ReactNode }) {
     });
   }, []);
 
-  // Subscribe to Firestore mangaCatalog overrides
+  // Load admin-managed manga catalog, chapters, and pages:
+  // Admins subscribe live; regular viewers & guests use 15-min cached reads.
   useEffect(() => {
-    const unsub = subscribeMangaCatalogOverrides(
-      (items) => setMangaOverrides(items),
-      () => {
-        // Non-fatal fallback to bundled manga catalog
-      }
-    );
-    return () => unsub();
-  }, []);
+    if (isAdmin) {
+      const unsubCatalog = subscribeMangaCatalogOverrides(
+        (items) => setMangaOverrides(items),
+        () => {
+          // Non-fatal fallback to bundled manga catalog
+        }
+      );
+      const unsubChapters = subscribeMangaChapters(
+        (items) => setAdminChapters(items),
+        () => {
+          // Non-fatal fallback to bundled chapters
+        }
+      );
+      const unsubPages = subscribeMangaPages(
+        (items) => setAdminPages(items),
+        () => {
+          // Non-fatal fallback to bundled pages
+        }
+      );
+      return () => {
+        unsubCatalog();
+        unsubChapters();
+        unsubPages();
+      };
+    }
 
-  // Subscribe to Firestore mangaChapters
-  useEffect(() => {
-    const unsub = subscribeMangaChapters(
-      (items) => setAdminChapters(items),
-      () => {
-        // Non-fatal fallback to bundled chapters
-      }
-    );
-    return () => unsub();
-  }, []);
+    let cancelled = false;
+    void Promise.allSettled([
+      fetchMangaCatalogOverridesCached(),
+      fetchMangaChaptersCached(),
+      fetchMangaPagesCached(),
+    ]).then(([catRes, chRes, pageRes]) => {
+      if (cancelled) return;
+      if (catRes.status === 'fulfilled') setMangaOverrides(catRes.value);
+      if (chRes.status === 'fulfilled') setAdminChapters(chRes.value);
+      if (pageRes.status === 'fulfilled') setAdminPages(pageRes.value);
+    });
 
-  // Subscribe to Firestore mangaPages
-  useEffect(() => {
-    const unsub = subscribeMangaPages(
-      (items) => setAdminPages(items),
-      () => {
-        // Non-fatal fallback to bundled pages
-      }
-    );
-    return () => unsub();
-  }, []);
+    return () => {
+      cancelled = true;
+    };
+  }, [isAdmin]);
 
   // Subscribe to user Firestore mangaLibrary (or restore guest state when signed out)
   useEffect(() => {
@@ -425,63 +449,60 @@ export function MangaProvider({ children }: { children: React.ReactNode }) {
     [getMangaBySlug, cacheExternalManga]
   );
 
-  const loadLiveChapters = useCallback(
-    async (manga: Manga): Promise<MangaChapter[]> => {
-      const existingLive = liveChaptersByManga[manga.id];
-      if (existingLive && existingLive.length > 0) {
-        return existingLive;
+  const loadLiveChapters = useCallback(async (manga: Manga): Promise<MangaChapter[]> => {
+    const existingLive = liveChaptersByMangaRef.current[manga.id];
+    if (existingLive && existingLive.length > 0) {
+      return existingLive;
+    }
+
+    const inFlight = liveFetchInFlightRef.current[manga.id];
+    if (inFlight) return inFlight;
+
+    const task = (async () => {
+      setLoadingLiveChaptersMap((prev) => ({ ...prev, [manga.id]: true }));
+      try {
+        const params = new URLSearchParams({ title: manga.title });
+        if (manga.alternativeTitle) params.set('altTitle', manga.alternativeTitle);
+        const res = await fetch(`/api/manga/chapters?${params.toString()}`);
+        if (!res.ok) return manga.chapters;
+        const json = (await res.json()) as {
+          chapters?: Array<{
+            id: string;
+            chapterNumber: number;
+            volume?: number;
+            title: string;
+            releaseDate: string;
+          }>;
+        };
+        if (!json.chapters || json.chapters.length === 0) return manga.chapters;
+
+        const mapped: MangaChapter[] = json.chapters.map((ch) => ({
+          id: ch.id,
+          mangaId: manga.id,
+          chapterNumber: ch.chapterNumber,
+          volume: ch.volume,
+          title: ch.title,
+          releaseDate: ch.releaseDate,
+          pageCount: 0,
+          sourceType: 'pages',
+          licenseNote: '',
+          isPublished: true,
+          pages: [],
+        }));
+
+        setLiveChaptersByManga((prev) => ({ ...prev, [manga.id]: mapped }));
+        return mapped;
+      } catch {
+        return manga.chapters;
+      } finally {
+        setLoadingLiveChaptersMap((prev) => ({ ...prev, [manga.id]: false }));
+        delete liveFetchInFlightRef.current[manga.id];
       }
+    })();
 
-      const inFlight = liveFetchInFlightRef.current[manga.id];
-      if (inFlight) return inFlight;
-
-      const task = (async () => {
-        setLoadingLiveChaptersMap((prev) => ({ ...prev, [manga.id]: true }));
-        try {
-          const params = new URLSearchParams({ title: manga.title });
-          if (manga.alternativeTitle) params.set('altTitle', manga.alternativeTitle);
-          const res = await fetch(`/api/manga/chapters?${params.toString()}`);
-          if (!res.ok) return manga.chapters;
-          const json = (await res.json()) as {
-            chapters?: Array<{
-              id: string;
-              chapterNumber: number;
-              volume?: number;
-              title: string;
-              releaseDate: string;
-            }>;
-          };
-          if (!json.chapters || json.chapters.length === 0) return manga.chapters;
-
-          const mapped: MangaChapter[] = json.chapters.map((ch) => ({
-            id: ch.id,
-            mangaId: manga.id,
-            chapterNumber: ch.chapterNumber,
-            volume: ch.volume,
-            title: ch.title,
-            releaseDate: ch.releaseDate,
-            pageCount: 0,
-            sourceType: 'pages',
-            licenseNote: '',
-            isPublished: true,
-            pages: [],
-          }));
-
-          setLiveChaptersByManga((prev) => ({ ...prev, [manga.id]: mapped }));
-          return mapped;
-        } catch {
-          return manga.chapters;
-        } finally {
-          setLoadingLiveChaptersMap((prev) => ({ ...prev, [manga.id]: false }));
-          delete liveFetchInFlightRef.current[manga.id];
-        }
-      })();
-
-      liveFetchInFlightRef.current[manga.id] = task;
-      return task;
-    },
-    [liveChaptersByManga]
-  );
+    liveFetchInFlightRef.current[manga.id] = task;
+    return task;
+  }, []);
 
   const isLoadingLiveChapters = useCallback(
     (mangaId: string) => Boolean(loadingLiveChaptersMap[mangaId]),
@@ -604,63 +625,73 @@ export function MangaProvider({ children }: { children: React.ReactNode }) {
       currentPage: number;
       totalPages: number;
       chapterCompleted?: boolean;
+      forceRemote?: boolean;
     }) => {
       const existing = readingProgressRef.current.find((p) => p.mangaId === params.mangaId);
       const completedSet = new Set(existing?.completedChapterIds || []);
-      if (params.chapterCompleted || params.currentPage >= params.totalPages) {
+      const isCompleted = Boolean(params.chapterCompleted || params.currentPage >= params.totalPages);
+      if (isCompleted) {
         completedSet.add(params.chapterId);
       }
       const completedList = Array.from(completedSet);
+      const now = Date.now();
+      const actorId = firebaseUser?.uid || 'guest';
 
-      if (firebaseUser?.uid) {
-        await saveMangaReadingState({
-          userId: firebaseUser.uid,
-          mangaId: params.mangaId,
-          chapterId: params.chapterId,
-          chapterNumber: params.chapterNumber,
-          chapterTitle: params.chapterTitle,
-          currentPage: params.currentPage,
-          totalPages: params.totalPages,
-          completedChapterIds: completedList,
-          chapterCompleted: Boolean(params.chapterCompleted || params.currentPage >= params.totalPages),
-        });
-      } else {
-        setReadingProgress((prev) => {
-          const rest = prev.filter((p) => p.mangaId !== params.mangaId);
-          return [
-            ...rest,
-            {
-              userId: 'guest',
-              mangaId: params.mangaId,
-              chapterId: params.chapterId,
-              chapterNumber: params.chapterNumber,
-              chapterTitle: params.chapterTitle,
-              currentPage: params.currentPage,
-              totalPages: params.totalPages,
-              completedChapterIds: completedList,
-              lastReadAt: Date.now(),
-            },
-          ];
-        });
+      setReadingProgress((prev) => {
+        const rest = prev.filter((p) => p.mangaId !== params.mangaId);
+        return [
+          ...rest,
+          {
+            userId: actorId,
+            mangaId: params.mangaId,
+            chapterId: params.chapterId,
+            chapterNumber: params.chapterNumber,
+            chapterTitle: params.chapterTitle,
+            currentPage: params.currentPage,
+            totalPages: params.totalPages,
+            completedChapterIds: completedList,
+            lastReadAt: now,
+          },
+        ];
+      });
 
-        setReadingHistory((prev) => {
-          const rest = prev.filter((h) => h.chapterId !== params.chapterId);
-          return [
-            {
-              userId: 'guest',
-              mangaId: params.mangaId,
-              chapterId: params.chapterId,
-              chapterNumber: params.chapterNumber,
-              chapterTitle: params.chapterTitle,
-              lastPage: params.currentPage,
-              totalPages: params.totalPages,
-              completed: Boolean(params.chapterCompleted || params.currentPage >= params.totalPages),
-              lastReadAt: Date.now(),
-            },
-            ...rest,
-          ].slice(0, 50);
-        });
-      }
+      setReadingHistory((prev) => {
+        const rest = prev.filter((h) => h.chapterId !== params.chapterId);
+        return [
+          {
+            userId: actorId,
+            mangaId: params.mangaId,
+            chapterId: params.chapterId,
+            chapterNumber: params.chapterNumber,
+            chapterTitle: params.chapterTitle,
+            lastPage: params.currentPage,
+            totalPages: params.totalPages,
+            completed: isCompleted,
+            lastReadAt: now,
+          },
+          ...rest,
+        ].slice(0, firebaseUser?.uid ? 250 : 50);
+      });
+
+      if (!firebaseUser?.uid) return;
+
+      const syncKey = `${firebaseUser.uid}__${params.mangaId}__${params.chapterId}`;
+      const lastSync = lastRemoteReadingSyncRef.current[syncKey] || 0;
+      const shouldSyncRemote = Boolean(params.forceRemote) || isCompleted || now - lastSync >= 15_000;
+      if (!shouldSyncRemote) return;
+      lastRemoteReadingSyncRef.current[syncKey] = now;
+
+      await saveMangaReadingState({
+        userId: firebaseUser.uid,
+        mangaId: params.mangaId,
+        chapterId: params.chapterId,
+        chapterNumber: params.chapterNumber,
+        chapterTitle: params.chapterTitle,
+        currentPage: params.currentPage,
+        totalPages: params.totalPages,
+        completedChapterIds: completedList,
+        chapterCompleted: isCompleted,
+      });
     },
     [firebaseUser?.uid]
   );

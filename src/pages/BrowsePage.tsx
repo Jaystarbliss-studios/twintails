@@ -22,6 +22,7 @@ import {
   getSearchSuggestions,
 } from '../utils/catalogLogic';
 import { AnimePosterCard } from '../components/AnimePosterCard';
+import { MediaCategorySwitcher } from '../components/MediaCategorySwitcher';
 
 interface BrowsePageProps {
   mode?: 'discover' | 'browse' | 'movies' | 'series' | 'genres';
@@ -294,6 +295,14 @@ export function BrowsePage({ mode = 'discover', initialSearch = '', onNavigate }
   return (
     <main className="min-h-screen bg-[#07070B] pt-20 sm:pt-24 pb-20 lg:pb-16">
       <div className="max-w-[1440px] mx-auto px-4 sm:px-8 space-y-6 sm:space-y-8">
+        {/* Unified Content Switcher: Anime · Manga · Novels */}
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <MediaCategorySwitcher active="anime" onNavigate={onNavigate} />
+          <span className="text-xs font-medium text-slate-400">
+            Unified TwinTails Library · Switch between Anime, Manga &amp; Novels
+          </span>
+        </div>
+
         {/* Header Row */}
         <div className="flex flex-col md:flex-row md:items-end justify-between gap-4">
           <div>

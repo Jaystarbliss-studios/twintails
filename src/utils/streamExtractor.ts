@@ -302,9 +302,25 @@ interface PlayerHostResult {
   referer: string;
 }
 
+function appendMasterAudioTypeParam(rawUrl: string, audio?: 'sub' | 'dub'): string {
+  if (!rawUrl || !audio) return rawUrl;
+  if (!/\/master\.m3u8(?:\?|$)/i.test(rawUrl)) return rawUrl;
+  if (/[?&]t=/i.test(rawUrl)) return rawUrl;
+  return `${rawUrl}${rawUrl.includes('?') ? '&' : '?'}t=${encodeURIComponent(audio)}`;
+}
+
+function isEnglishAudioMediaLine(line: string): boolean {
+  return (
+    /LANGUAGE="(?:en|eng|en-[a-z]+)"/i.test(line) ||
+    /NAME="[^"]*(?:english|\beng\b|\bdub\b)[^"]*"/i.test(line) ||
+    /URI="[^"]*\/audio\/(?:en|eng)\//i.test(line)
+  );
+}
+
 async function resolvePlayerEmbedUrl(
   embedUrl: string,
-  refererOverride?: string
+  refererOverride?: string,
+  audio?: 'sub' | 'dub'
 ): Promise<PlayerHostResult> {
   const parsed = new URL(embedUrl);
   const baseOrigin = parsed.origin;
@@ -321,11 +337,25 @@ async function resolvePlayerEmbedUrl(
     PROVIDER_STEP_TIMEOUT_MS
   );
 
+  // Detect embed page declared audio type (e.g. window.settings = { ..., type: 'dub' })
+  const pageDeclaredType = html.match(/\btype\s*:\s*['"](sub|hsub|dub)['"]/i)?.[1]?.toLowerCase();
+  if (audio === 'dub' && (pageDeclaredType === 'sub' || pageDeclaredType === 'hsub')) {
+    throw new Error(`Embed at ${baseOrigin} resolved to SUB instead of requested DUB`);
+  }
+  const effectiveAudio: 'sub' | 'dub' | undefined =
+    audio || (pageDeclaredType === 'dub' ? 'dub' : pageDeclaredType ? 'sub' : undefined);
+
   // Some embeds include a direct master.m3u8 URL inline
   const inlineM3u8 = html.match(/https?:\/\/[^\s"'<>]+\.m3u8[^\s"'<>]*/i)?.[0];
   if (inlineM3u8) {
     return {
-      sources: [{ url: inlineM3u8, quality: 'auto', isM3U8: true }],
+      sources: [
+        {
+          url: appendMasterAudioTypeParam(inlineM3u8, effectiveAudio),
+          quality: 'auto',
+          isM3U8: true,
+        },
+      ],
       subtitles: [],
       referer: `${baseOrigin}/`,
     };
@@ -381,8 +411,9 @@ async function resolvePlayerEmbedUrl(
     }
     if (Array.isArray(dec?.result?.sources)) {
       for (const s of dec.result.sources) {
-        const u = s.file || s.url;
-        if (u && /^https?:\/\//i.test(u)) {
+        const rawU = s.file || s.url;
+        if (rawU && /^https?:\/\//i.test(rawU)) {
+          const u = appendMasterAudioTypeParam(rawU, effectiveAudio);
           extractedSources.push({
             url: u,
             quality: s.label || 'auto',
@@ -394,28 +425,62 @@ async function resolvePlayerEmbedUrl(
   }
 
   if (resolvedFileUrl && /^https?:\/\//i.test(resolvedFileUrl)) {
+    const finalFileUrl = appendMasterAudioTypeParam(resolvedFileUrl, effectiveAudio);
     extractedSources.unshift({
-      url: resolvedFileUrl,
+      url: finalFileUrl,
       quality: 'auto',
-      isM3U8: resolvedFileUrl.includes('.m3u8'),
+      isM3U8: finalFileUrl.includes('.m3u8'),
     });
   }
 
   if (Array.isArray(sourceJson.sources)) {
     for (const s of sourceJson.sources) {
-      const u = s.file || s.url;
-      if (u && /^https?:\/\//i.test(u) && !extractedSources.some((x) => x.url === u)) {
-        extractedSources.push({
-          url: u,
-          quality: s.label || 'auto',
-          isM3U8: u.includes('.m3u8'),
-        });
+      const rawU = s.file || s.url;
+      if (rawU && /^https?:\/\//i.test(rawU)) {
+        const u = appendMasterAudioTypeParam(rawU, effectiveAudio);
+        if (!extractedSources.some((x) => x.url === u)) {
+          extractedSources.push({
+            url: u,
+            quality: s.label || 'auto',
+            isM3U8: u.includes('.m3u8'),
+          });
+        }
       }
     }
   }
 
   if (extractedSources.length === 0) {
     throw new Error(`No decrypted stream URLs returned by ${baseOrigin}`);
+  }
+
+  // If DUB was requested and the playlist is a multi-audio master.m3u8, verify it actually includes an English audio track
+  if (effectiveAudio === 'dub' && extractedSources[0]?.isM3U8) {
+    try {
+      const m3u8Text = await fetchText(
+        extractedSources[0].url,
+        {
+          headers: {
+            'User-Agent': DEFAULT_USER_AGENT,
+            Referer: `${baseOrigin}/`,
+          },
+        },
+        4500
+      );
+      const audioLines = m3u8Text
+        .split(/\r?\n/)
+        .filter((l) => l.trim().startsWith('#EXT-X-MEDIA:') && l.includes('TYPE=AUDIO'));
+      if (audioLines.length > 0 && !audioLines.some(isEnglishAudioMediaLine)) {
+        throw new Error(`Multi-audio playlist at ${baseOrigin} does not include an English dub track`);
+      }
+    } catch (verifyErr) {
+      if (
+        verifyErr instanceof Error &&
+        verifyErr.message.includes('does not include an English dub track')
+      ) {
+        throw verifyErr;
+      }
+      // If manifest probe times out, continue with extracted source
+    }
   }
 
   const subtitles: ExtractedSubtitleTrack[] = (sourceJson.tracks || [])
@@ -460,7 +525,7 @@ async function resolveDirectPlayerHost(
   let lastErr: Error | null = null;
   for (const url of candidateUrls) {
     try {
-      const resolved = await resolvePlayerEmbedUrl(url, `${baseOrigin}/`);
+      const resolved = await resolvePlayerEmbedUrl(url, `${baseOrigin}/`, audio);
       return {
         sources: resolved.sources,
         subtitles: resolved.subtitles,
@@ -598,8 +663,16 @@ async function resolveFromAnikotoTemplateSite(
         }
       );
       const $srv = load(srvList.result || '');
-      const matchingType = $srv(`.type[data-type="${audio}"] li[data-link-id]`);
-      const list = matchingType.length > 0 ? matchingType : $srv('li[data-link-id]');
+      const matchingType = $srv(
+        `.type[data-type="${audio}"] li[data-link-id], [data-type="${audio}"] li[data-link-id]`
+      );
+      // Never fall back to SUB servers when DUB is requested
+      const list =
+        matchingType.length > 0
+          ? matchingType
+          : audio === 'sub'
+            ? $srv('li[data-link-id]')
+            : matchingType;
       const linkIds = list
         .map((_, el) => $srv(el).attr('data-link-id'))
         .get()
@@ -638,7 +711,7 @@ async function resolveFromAnikotoTemplateSite(
 
   for (const embedUrl of embedCandidates) {
     try {
-      const resolved = await resolvePlayerEmbedUrl(embedUrl, `${siteOrigin}/`);
+      const resolved = await resolvePlayerEmbedUrl(embedUrl, `${siteOrigin}/`, audio);
       return {
         sources: resolved.sources,
         subtitles: resolved.subtitles,
@@ -691,6 +764,9 @@ async function resolveFromConsumetProvider(
   episodeNumber: number,
   audio: 'sub' | 'dub'
 ): Promise<StreamExtractionPayload> {
+  if (providerId === 'animepahe' && audio === 'dub') {
+    throw new Error('AnimePahe does not provide dedicated English dub streams');
+  }
   const provider =
     providerId === 'hianime' ? new ANIME.Hianime() : new ANIME.AnimePahe();
 

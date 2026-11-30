@@ -178,11 +178,12 @@ export function PWAInstallGateModal() {
  * Non-intrusive connectivity banner shown when the device goes offline.
  */
 export function OfflineIndicator({ onNavigate }: { onNavigate: (path: string) => void }) {
-  const { isOnline, offlineEpisodes, offlineChapters } = useOffline();
+  const { isOnline, offlineEpisodes, offlineChapters, offlineNovelChapters } = useOffline();
 
   if (isOnline) return null;
 
-  const savedTotal = offlineEpisodes.length + offlineChapters.length;
+  const savedTotal =
+    offlineEpisodes.length + offlineChapters.length + offlineNovelChapters.length;
 
   return (
     <div

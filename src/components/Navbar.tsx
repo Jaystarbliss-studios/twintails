@@ -14,16 +14,16 @@ interface NavbarProps {
 
 const NAV_LINKS = [
   { label: 'Home', path: '/' },
-  { label: 'Anime', path: '/anime' },
+  { label: 'Explore', path: '/anime' },
   { label: 'Movies', path: '/movies' },
   { label: 'Series', path: '/series' },
-  { label: 'Manga', path: '/manga' },
+  { label: 'Manga & Novels', path: '/manga' },
   { label: 'Downloads', path: '/downloads' },
   { label: 'Watchlist', path: '/my-list' },
 ];
 
 export function Navbar({ currentPath, onNavigate, onOpenSearch }: NavbarProps) {
-  const { firebaseUser, profile, isAdmin, logout } = useAuth();
+  const { firebaseUser, profile, isAdmin, isVerifiedStudent, logout } = useAuth();
   const { notifications, markNotificationRead, markAllNotificationsRead } = useLibrary();
   const { offlineEpisodes, offlineChapters } = useOffline();
   const offlineCount = offlineEpisodes.length + offlineChapters.length;
@@ -60,7 +60,14 @@ export function Navbar({ currentPath, onNavigate, onOpenSearch }: NavbarProps) {
   const isNavLinkActive = (path: string) => {
     if (path === '/') return currentPath === '/';
     if (path === '/anime') return currentPath === '/anime' || currentPath === '/discover' || currentPath === '/browse';
-    if (path === '/manga') return currentPath.startsWith('/manga') || currentPath.startsWith('/read');
+    if (path === '/manga') {
+      return (
+        currentPath.startsWith('/manga') ||
+        currentPath.startsWith('/read') ||
+        currentPath.startsWith('/novel') ||
+        currentPath.startsWith('/read-novel')
+      );
+    }
     return currentPath.startsWith(path);
   };
 
@@ -237,14 +244,26 @@ export function Navbar({ currentPath, onNavigate, onOpenSearch }: NavbarProps) {
                 <span className="hidden sm:inline text-sm font-medium text-white max-w-[120px] truncate">
                   {profile?.displayName || 'Profile'}
                 </span>
+                {isVerifiedStudent && (
+                  <span title="Verified Student" className="inline-flex items-center">
+                    <BrandLogo size={16} variant="mark" />
+                  </span>
+                )}
               </button>
 
               {userMenuOpen && (
                 <div className="absolute right-0 mt-2 w-56 bg-[#07070B]/95 backdrop-blur-md shadow-2xl overflow-hidden z-50 py-1 divide-y divide-white/[0.06]">
                   <div className="px-4 py-2">
-                    <p className="text-sm font-semibold text-white truncate">
-                      {profile?.displayName || 'TwinTails Member'}
-                    </p>
+                    <div className="flex items-center gap-1.5">
+                      <p className="text-sm font-semibold text-white truncate">
+                        {profile?.displayName || 'TwinTails Member'}
+                      </p>
+                      {isVerifiedStudent && (
+                        <span title="Verified Student" className="inline-flex items-center shrink-0">
+                          <BrandLogo size={15} variant="mark" />
+                        </span>
+                      )}
+                    </div>
                     <p className="text-xs text-slate-400 truncate">{firebaseUser.email}</p>
                   </div>
                   <div className="py-1 space-y-0.5">
@@ -328,8 +347,8 @@ export function Navbar({ currentPath, onNavigate, onOpenSearch }: NavbarProps) {
         >
           {[
             ...NAV_LINKS,
+            { label: 'Novels', path: '/novels' },
             { label: 'Genres', path: '/genres' },
-            { label: 'Discover', path: '/discover' },
             ...(isAdmin ? [{ label: 'Admin Console', path: '/admin' }] : []),
           ].map((link) => {
             const active = isNavLinkActive(link.path);

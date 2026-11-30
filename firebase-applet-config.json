@@ -1,12 +1,12 @@
 {
-  "projectId": "gen-lang-client-0316321920",
-  "appId": "1:50142602892:web:f986f3ddfd3f809f1c7da9",
-  "apiKey": "AIzaSyD3QWVeLfY-mVnNHqFjUFxAYXYu1_4Gh8s",
-  "authDomain": "gen-lang-client-0316321920.firebaseapp.com",
-  "firestoreDatabaseId": "ai-studio-remixkurohanaani-6e5c2279-989c-4d23-a134-55740b335d29",
-  "storageBucket": "gen-lang-client-0316321920.firebasestorage.app",
-  "messagingSenderId": "50142602892",
+  "projectId": "twin-tails-jdi",
+  "appId": "1:551423413999:web:87b4a3aa8b8737057b551a",
+  "apiKey": "AIzaSyCfVaduFo0XhPTnfT_7n3-z3yByYgwuCJk",
+  "authDomain": "twin-tails-jdi.firebaseapp.com",
+  "firestoreDatabaseId": "twintails",
+  "storageBucket": "twin-tails-jdi.firebasestorage.app",
+  "messagingSenderId": "551423413999",
   "measurementId": "",
-  "oAuthClientId": "50142602892-vh3ehqeetq3fivlba8tn8lf6lv06n0h2.apps.googleusercontent.com",
+  "oAuthClientId": "551423413999-1d6kk0l86lgssjijlsj5oh9r6p4o97jg.apps.googleusercontent.com",
   "recaptchaSiteKey": ""
 }

@@ -9,6 +9,7 @@ import {
   Download,
   Home,
   Loader2,
+  Lock,
   Maximize2,
   Minimize2,
   RefreshCw,
@@ -17,6 +18,7 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
+import { useAuth } from '../context/AuthContext';
 import { useManga } from '../context/MangaContext';
 import { useOffline } from '../context/OfflineContext';
 import { READER_SHORTCUT_EVENT } from '../hooks/useKeyboardShortcuts';
@@ -36,7 +38,10 @@ import {
   shouldPreloadNextChapter,
   warmPageImages,
 } from '../utils/mangaReaderLoader';
-import { buildOfflineChapterKey } from '../utils/offlineManifestLogic';
+import {
+  buildOfflineChapterKey,
+  isGuestChapterAllowedOnline,
+} from '../utils/offlineManifestLogic';
 
 interface MangaReaderPageProps {
   mangaSlug: string;
@@ -164,6 +169,7 @@ export function MangaReaderPage({ mangaSlug, chapterId, onNavigate }: MangaReade
     getProgressForManga,
   } = useManga();
 
+  const { firebaseUser, loading: authLoading, openSignInGate } = useAuth();
   const {
     isOnline,
     isInstalled,
@@ -252,12 +258,25 @@ export function MangaReaderPage({ mangaSlug, chapterId, onNavigate }: MangaReade
   const [controlsVisible, setControlsVisible] = useState(true);
   const [showSettingsMenu, setShowSettingsMenu] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [guestLockedChapter, setGuestLockedChapter] = useState<MangaChapter | null>(null);
 
   const containerRef = useRef<HTMLDivElement>(null);
   const scrollSentinelRef = useRef<HTMLDivElement>(null);
   const pageNodeMapRef = useRef<Map<string, HTMLDivElement>>(new Map());
+  const pageRefCallbacksRef = useRef<Map<string, (el: HTMLDivElement | null) => void>>(new Map());
+  const pageObserverRef = useRef<IntersectionObserver | null>(null);
   const appendingChapterIdsRef = useRef<Set<string>>(new Set());
   const offlineGatePromptedRef = useRef<boolean>(false);
+  const promptedNextChapterGateRef = useRef<string | null>(null);
+  const sentinelIntersectingRef = useRef<boolean>(false);
+  const lastSentinelTriggerAtRef = useRef<number>(0);
+
+  const mangaRef = useRef<Manga | undefined>(manga);
+  mangaRef.current = manga;
+  const streamChaptersRef = useRef<StreamChapterEntry[]>(streamChapters);
+  streamChaptersRef.current = streamChapters;
+  const getProgressForMangaRef = useRef(getProgressForManga);
+  getProgressForMangaRef.current = getProgressForManga;
 
   // Enforce vertical scroll mode if a previous session saved another mode
   useEffect(() => {
@@ -326,19 +345,44 @@ export function MangaReaderPage({ mangaSlug, chapterId, onNavigate }: MangaReade
     return manga ? sortChapters(manga.chapters, 'asc') : [];
   }, [manga]);
 
+  const isChapterAllowedForGuest = useCallback(
+    (ch: Pick<MangaChapter, 'id' | 'chapterNumber'>): boolean => {
+      return isGuestChapterAllowedOnline({
+        isAuthenticated: Boolean(firebaseUser),
+        isOnline,
+        isSavedOffline: Boolean(getSavedChapter(mangaSlug, ch.id)),
+        chapterNumber: ch.chapterNumber,
+      });
+    },
+    [firebaseUser, isOnline, getSavedChapter, mangaSlug]
+  );
+
   // Reset provider failover state when navigating explicitly to a new route chapter
   useEffect(() => {
     setFailedProviders([]);
     setActiveChapterId(chapterId);
+    setGuestLockedChapter(null);
+    promptedNextChapterGateRef.current = null;
     appendingChapterIdsRef.current.clear();
   }, [mangaSlug, chapterId]);
 
   // Load the route chapter (using instant cache hit if preloaded!)
   useEffect(() => {
     if (!manga || !routeChapter) return;
+    if (authLoading) return;
 
     const targetChapterId = matchedRouteChapter?.id || routeChapter.id;
     const targetChapterNumber = matchedRouteChapter?.chapterNumber ?? parsedFallbackChapterNum;
+
+    if (!isChapterAllowedForGuest({ id: targetChapterId, chapterNumber: targetChapterNumber ?? routeChapter.chapterNumber })) {
+      setGuestLockedChapter(routeChapter);
+      setStreamChapters([]);
+      setActiveChapterId(targetChapterId);
+      openSignInGate('manga_ch1', { returnTo: `/read/${manga.slug}/${targetChapterId}` });
+      return;
+    }
+
+    setGuestLockedChapter(null);
 
     const cached =
       failedProviders.length === 0 && reloadNonce === 0
@@ -444,18 +488,24 @@ export function MangaReaderPage({ mangaSlug, chapterId, onNavigate }: MangaReade
     parsedFallbackChapterNum,
     failedProviders,
     reloadNonce,
+    authLoading,
+    firebaseUser,
+    isChapterAllowedForGuest,
+    openSignInGate,
   ]);
 
   // Keep chapter metadata titles synced once live chapters hydrate
   useEffect(() => {
     if (!manga || manga.chapters.length === 0) return;
-    setStreamChapters((prev) =>
-      prev.map((entry) => {
+    setStreamChapters((prev) => {
+      let changed = false;
+      const next = prev.map((entry) => {
         const fresh = manga.chapters.find((c) => c.id === entry.chapter.id);
         if (!fresh) return entry;
         if (fresh.title === entry.chapter.title && fresh.chapterNumber === entry.chapter.chapterNumber) {
           return entry;
         }
+        changed = true;
         return {
           ...entry,
           chapter: {
@@ -463,8 +513,9 @@ export function MangaReaderPage({ mangaSlug, chapterId, onNavigate }: MangaReade
             pageCount: entry.pages.length || fresh.pageCount,
           },
         };
-      })
-    );
+      });
+      return changed ? next : prev;
+    });
   }, [manga?.chapters]);
 
   // Scroll to top when route chapter explicitly changes
@@ -510,95 +561,116 @@ export function MangaReaderPage({ mangaSlug, chapterId, onNavigate }: MangaReade
     });
   }, []);
 
+  const expandChapterWindowRef = useRef(expandChapterWindow);
+  expandChapterWindowRef.current = expandChapterWindow;
+
   // Append the next chapter seamlessly in Vertical Scroll mode
   const appendNextChapterToStream = useCallback(
-    (afterChapterId: string) => {
-      if (!manga) return;
-      const { next } = findAdjacentChapters(manga.chapters, afterChapterId);
+    (afterChapterId: string, showGateOnBlock = false) => {
+      const currentManga = mangaRef.current;
+      if (!currentManga) return;
+      const { next } = findAdjacentChapters(currentManga.chapters, afterChapterId);
       if (!next || next.sourceType !== 'pages') return;
+
+      if (
+        !isGuestChapterAllowedOnline({
+          isAuthenticated: Boolean(firebaseUser),
+          isOnline,
+          isSavedOffline: Boolean(getSavedChapter(currentManga.slug, next.id)),
+          chapterNumber: next.chapterNumber,
+        })
+      ) {
+        if (showGateOnBlock && promptedNextChapterGateRef.current !== next.id) {
+          promptedNextChapterGateRef.current = next.id;
+          openSignInGate('manga_ch1', { returnTo: `/read/${currentManga.slug}/${next.id}` });
+        }
+        return;
+      }
+
       if (appendingChapterIdsRef.current.has(next.id)) return;
 
       // Avoid duplicates if already in stream
       appendingChapterIdsRef.current.add(next.id);
 
-      const cached = getCachedChapterPages(manga.id, next.id);
-      if (cached && cached.pages.length > 0) {
-        const initialLoaded = computeInitialLoadedCount(cached.pages.length, INITIAL_PREFETCH_BATCH);
-        warmPageImages(cached.pages, 0, INITIAL_PREFETCH_BATCH);
-        setStreamChapters((prev) => {
-          if (prev.some((e) => e.chapter.id === next.id)) return prev;
-          return [
-            ...prev,
-            {
-              chapter: { ...next, pageCount: cached.pages.length },
-              pages: cached.pages,
-              loadedCount: initialLoaded,
-              loading: false,
-              error: null,
-              providerUsed: cached.providerUsed,
-            },
-          ];
-        });
-        return;
-      }
-
+    const cached = getCachedChapterPages(currentManga.id, next.id);
+    if (cached && cached.pages.length > 0) {
+      const initialLoaded = computeInitialLoadedCount(cached.pages.length, INITIAL_PREFETCH_BATCH);
+      warmPageImages(cached.pages, 0, INITIAL_PREFETCH_BATCH);
       setStreamChapters((prev) => {
         if (prev.some((e) => e.chapter.id === next.id)) return prev;
         return [
           ...prev,
           {
-            chapter: next,
-            pages: [],
-            loadedCount: 0,
-            loading: true,
+            chapter: { ...next, pageCount: cached.pages.length },
+            pages: cached.pages,
+            loadedCount: initialLoaded,
+            loading: false,
             error: null,
-            providerUsed: null,
+            providerUsed: cached.providerUsed,
           },
         ];
       });
+      return;
+    }
 
-      fetchChapterPagesCached({
-        manga,
-        chapterId: next.id,
-        chapterNumber: next.chapterNumber,
-        chapter: next,
+    setStreamChapters((prev) => {
+      if (prev.some((e) => e.chapter.id === next.id)) return prev;
+      return [
+        ...prev,
+        {
+          chapter: next,
+          pages: [],
+          loadedCount: 0,
+          loading: true,
+          error: null,
+          providerUsed: null,
+        },
+      ];
+    });
+
+    fetchChapterPagesCached({
+      manga: currentManga,
+      chapterId: next.id,
+      chapterNumber: next.chapterNumber,
+      chapter: next,
+    })
+      .then((res) => {
+        const initialLoaded = computeInitialLoadedCount(res.pages.length, INITIAL_PREFETCH_BATCH);
+        warmPageImages(res.pages, 0, INITIAL_PREFETCH_BATCH);
+        setStreamChapters((prev) =>
+          prev.map((e) =>
+            e.chapter.id === next.id
+              ? {
+                  ...e,
+                  chapter: { ...e.chapter, pageCount: res.pages.length },
+                  pages: res.pages,
+                  loadedCount: initialLoaded,
+                  loading: false,
+                  error: null,
+                  providerUsed: res.providerUsed,
+                }
+              : e
+          )
+        );
       })
-        .then((res) => {
-          const initialLoaded = computeInitialLoadedCount(res.pages.length, INITIAL_PREFETCH_BATCH);
-          warmPageImages(res.pages, 0, INITIAL_PREFETCH_BATCH);
-          setStreamChapters((prev) =>
-            prev.map((e) =>
-              e.chapter.id === next.id
-                ? {
-                    ...e,
-                    chapter: { ...e.chapter, pageCount: res.pages.length },
-                    pages: res.pages,
-                    loadedCount: initialLoaded,
-                    loading: false,
-                    error: null,
-                    providerUsed: res.providerUsed,
-                  }
-                : e
-            )
-          );
-        })
-        .catch(() => {
-          appendingChapterIdsRef.current.delete(next.id);
-          setStreamChapters((prev) =>
-            prev.map((e) =>
-              e.chapter.id === next.id
-                ? {
-                    ...e,
-                    loading: false,
-                    error: 'Could not load next chapter automatically.',
-                  }
-                : e
-            )
-          );
-        });
-    },
-    [manga]
-  );
+      .catch(() => {
+        appendingChapterIdsRef.current.delete(next.id);
+        setStreamChapters((prev) =>
+          prev.map((e) =>
+            e.chapter.id === next.id
+              ? {
+                  ...e,
+                  loading: false,
+                  error: 'Could not load next chapter automatically.',
+                }
+              : e
+          )
+        );
+      });
+  }, [firebaseUser, isOnline, getSavedChapter, openSignInGate]);
+
+  const appendNextChapterRef = useRef(appendNextChapterToStream);
+  appendNextChapterRef.current = appendNextChapterToStream;
 
   // Silent failover if the first page of the primary chapter errors out
   const triggerSilentPageFailover = useCallback(
@@ -610,37 +682,62 @@ export function MangaReaderPage({ mangaSlug, chapterId, onNavigate }: MangaReade
     [failedProviders]
   );
 
+  // Vertical Scroll Mode: Signature of loaded chapters/page counts
+  const streamSignature = useMemo(
+    () => streamChapters.map((e) => `${e.chapter.id}:${e.loadedCount}:${e.loading ? 1 : 0}`).join('|'),
+    [streamChapters]
+  );
+
   // Preload and append the NEXT chapter silently when within 5 pages of the end
   useEffect(() => {
-    if (!manga || !activeChapter || totalPages === 0) return;
+    if (!manga?.id || !activeChapter?.id || totalPages === 0) return;
     if (!shouldPreloadNextChapter(currentPage, totalPages)) return;
 
-    const lastEntry = streamChapters[streamChapters.length - 1];
+    const currentStream = streamChaptersRef.current;
+    const lastEntry = currentStream[currentStream.length - 1];
     if (
       lastEntry &&
       !lastEntry.loading &&
       lastEntry.pages.length > 0 &&
       lastEntry.chapter.id === activeChapter.id
     ) {
-      appendNextChapterToStream(lastEntry.chapter.id);
+      appendNextChapterRef.current(lastEntry.chapter.id, false);
     }
-  }, [
-    manga,
-    activeChapter?.id,
-    currentPage,
-    totalPages,
-    streamChapters,
-    appendNextChapterToStream,
-  ]);
+  }, [manga?.id, activeChapter?.id, currentPage, totalPages, streamSignature]);
 
-  // Vertical Scroll Mode: IntersectionObserver tracking currently visible page & chapter
-  const streamSignature = useMemo(
-    () => streamChapters.map((e) => `${e.chapter.id}:${e.loadedCount}`).join('|'),
-    [streamChapters]
-  );
+  const showReaderStage =
+    !guestLockedChapter &&
+    !(
+      (loadingPages && streamChapters.length <= 1) ||
+      ((pagesError || totalPages === 0) && streamChapters.length <= 1)
+    );
 
+  // Stable ref callback generator so React does not re-observe page nodes on unrelated re-renders
+  const getPageRefCallback = useCallback((pageKey: string) => {
+    let cb = pageRefCallbacksRef.current.get(pageKey);
+    if (!cb) {
+      cb = (el: HTMLDivElement | null) => {
+        const prevEl = pageNodeMapRef.current.get(pageKey);
+        if (el) {
+          if (prevEl !== el) {
+            if (prevEl) pageObserverRef.current?.unobserve(prevEl);
+            pageNodeMapRef.current.set(pageKey, el);
+            pageObserverRef.current?.observe(el);
+          }
+        } else {
+          if (prevEl) pageObserverRef.current?.unobserve(prevEl);
+          pageNodeMapRef.current.delete(pageKey);
+          pageRefCallbacksRef.current.delete(pageKey);
+        }
+      };
+      pageRefCallbacksRef.current.set(pageKey, cb);
+    }
+    return cb;
+  }, []);
+
+  // Vertical Scroll Mode: Persistent IntersectionObserver tracking currently visible page & chapter
   useEffect(() => {
-    if (typeof IntersectionObserver === 'undefined') return;
+    if (!showReaderStage || typeof IntersectionObserver === 'undefined') return;
 
     const observer = new IntersectionObserver(
       (entries) => {
@@ -656,9 +753,10 @@ export function MangaReaderPage({ mangaSlug, chapterId, onNavigate }: MangaReade
           }
         }
         if (best) {
-          setActiveChapterId(best.chapterId);
-          setCurrentPage(best.pageNumber);
-          expandChapterWindow(best.chapterId, best.pageNumber);
+          const matched = best;
+          setActiveChapterId((prev) => (prev === matched.chapterId ? prev : matched.chapterId));
+          setCurrentPage((prev) => (prev === matched.pageNumber ? prev : matched.pageNumber));
+          expandChapterWindowRef.current(matched.chapterId, matched.pageNumber);
         }
       },
       {
@@ -667,37 +765,60 @@ export function MangaReaderPage({ mangaSlug, chapterId, onNavigate }: MangaReade
       }
     );
 
+    pageObserverRef.current = observer;
     for (const node of pageNodeMapRef.current.values()) {
       observer.observe(node);
     }
 
-    return () => observer.disconnect();
-  }, [streamSignature, expandChapterWindow]);
+    return () => {
+      if (pageObserverRef.current === observer) {
+        pageObserverRef.current = null;
+      }
+      observer.disconnect();
+    };
+  }, [manga?.id, chapterId, showReaderStage]);
+
+  const triggerSentinelExpansion = useCallback(() => {
+    const now = Date.now();
+    if (now - lastSentinelTriggerAtRef.current < 100) return;
+
+    const currentStream = streamChaptersRef.current;
+    const last = currentStream[currentStream.length - 1];
+    if (!last || last.loading || last.pages.length === 0) return;
+
+    if (last.loadedCount < last.pages.length) {
+      lastSentinelTriggerAtRef.current = now;
+      setStreamChapters((prev) => {
+        if (prev.length === 0) return prev;
+        const idx = prev.length - 1;
+        const item = prev[idx];
+        if (item.loading || item.loadedCount >= item.pages.length) return prev;
+        const nextLoaded = Math.min(item.pages.length, item.loadedCount + ROLLING_BATCH_SIZE);
+        if (nextLoaded === item.loadedCount) return prev;
+        warmPageImages(item.pages, item.loadedCount, nextLoaded - item.loadedCount);
+        return prev.map((entry, i) => (i === idx ? { ...entry, loadedCount: nextLoaded } : entry));
+      });
+    } else {
+      lastSentinelTriggerAtRef.current = now;
+      appendNextChapterRef.current(last.chapter.id, true);
+    }
+  }, []);
 
   // Vertical Scroll Mode: Bottom sentinel observer for fast-scrolling batch expansion & next-chapter auto-append
   useEffect(() => {
+    if (!showReaderStage) {
+      sentinelIntersectingRef.current = false;
+      return;
+    }
     const sentinel = scrollSentinelRef.current;
     if (!sentinel || typeof IntersectionObserver === 'undefined') return;
 
     const observer = new IntersectionObserver(
       (entries) => {
-        if (!entries.some((e) => e.isIntersecting)) return;
-        const last = streamChapters[streamChapters.length - 1];
-        if (!last || last.loading || last.pages.length === 0) return;
-
-        if (last.loadedCount < last.pages.length) {
-          // Expand by next batch of 5 pages smoothly
-          setStreamChapters((prev) =>
-            prev.map((item, i) => {
-              if (i !== prev.length - 1) return item;
-              const nextLoaded = Math.min(item.pages.length, item.loadedCount + ROLLING_BATCH_SIZE);
-              warmPageImages(item.pages, item.loadedCount, nextLoaded - item.loadedCount);
-              return { ...item, loadedCount: nextLoaded };
-            })
-          );
-        } else {
-          // Reached the end of the last loaded chapter — seamlessly append the next chapter!
-          appendNextChapterToStream(last.chapter.id);
+        const isIntersecting = entries.some((e) => e.isIntersecting);
+        sentinelIntersectingRef.current = isIntersecting;
+        if (isIntersecting) {
+          triggerSentinelExpansion();
         }
       },
       {
@@ -707,8 +828,22 @@ export function MangaReaderPage({ mangaSlug, chapterId, onNavigate }: MangaReade
     );
 
     observer.observe(sentinel);
-    return () => observer.disconnect();
-  }, [streamChapters, appendNextChapterToStream]);
+    return () => {
+      sentinelIntersectingRef.current = false;
+      observer.disconnect();
+    };
+  }, [manga?.id, chapterId, showReaderStage, triggerSentinelExpansion]);
+
+  // If sentinel remains intersecting after a batch expansion (e.g. short chapter), step smoothly without looping
+  useEffect(() => {
+    if (!showReaderStage || !sentinelIntersectingRef.current) return;
+    const timer = window.setTimeout(() => {
+      if (sentinelIntersectingRef.current) {
+        triggerSentinelExpansion();
+      }
+    }, 140);
+    return () => window.clearTimeout(timer);
+  }, [streamSignature, showReaderStage, triggerSentinelExpansion]);
 
   // Silently sync browser URL as the user scrolls continuously into a new chapter (no scroll reset!)
   useEffect(() => {
@@ -722,13 +857,13 @@ export function MangaReaderPage({ mangaSlug, chapterId, onNavigate }: MangaReade
   // Restore saved reading page when opening the route chapter
   const lastRestoredChapterRef = useRef<string | null>(null);
   useEffect(() => {
-    if (!manga || !routeChapter || totalPages === 0) return;
+    if (!manga?.id || !routeChapter || totalPages === 0) return;
     const targetId = matchedRouteChapter?.id || routeChapter.id;
     const chapterKey = `${manga.id}__${targetId}`;
     if (lastRestoredChapterRef.current === chapterKey) return;
     lastRestoredChapterRef.current = chapterKey;
 
-    const prog = getProgressForManga(manga.id);
+    const prog = getProgressForMangaRef.current(manga.id);
     if (
       prog &&
       prog.chapterId === targetId &&
@@ -736,22 +871,25 @@ export function MangaReaderPage({ mangaSlug, chapterId, onNavigate }: MangaReade
       prog.currentPage >= 1
     ) {
       setCurrentPage(prog.currentPage);
-      expandChapterWindow(targetId, prog.currentPage);
+      expandChapterWindowRef.current(targetId, prog.currentPage);
     } else {
       setCurrentPage(1);
     }
-  }, [manga, routeChapter, matchedRouteChapter?.id, totalPages, getProgressForManga, expandChapterWindow]);
+  }, [manga?.id, routeChapter?.id, matchedRouteChapter?.id, totalPages]);
 
-  // Record reading progress as chapter/page changes (skip Firestore writes when offline to avoid stressing quota)
+  // Record reading progress as chapter/page changes (debounced for rapid page flips; immediate on chapter completion)
   const lastRecordedPageRef = useRef<string>('');
+  const pendingProgressRef = useRef<Parameters<typeof recordReadingProgress>[0] | null>(null);
+  const progressTimerRef = useRef<number | null>(null);
+
   useEffect(() => {
-    if (!manga || !activeChapter || totalPages === 0 || !isOnline) return;
+    if (!manga?.id || !activeChapter?.id || totalPages === 0 || !isOnline) return;
     const recordKey = `${manga.id}__${activeChapter.id}__${currentPage}`;
     if (lastRecordedPageRef.current === recordKey) return;
     lastRecordedPageRef.current = recordKey;
 
     const isCompleted = currentPage >= totalPages;
-    recordReadingProgress({
+    const payload = {
       mangaId: manga.id,
       chapterId: activeChapter.id,
       chapterNumber: activeChapter.chapterNumber,
@@ -759,12 +897,62 @@ export function MangaReaderPage({ mangaSlug, chapterId, onNavigate }: MangaReade
       currentPage,
       totalPages,
       chapterCompleted: isCompleted,
-    });
-  }, [currentPage, manga, activeChapter, totalPages, isOnline, recordReadingProgress]);
+      forceRemote: isCompleted,
+    };
+
+    if (progressTimerRef.current !== null) {
+      window.clearTimeout(progressTimerRef.current);
+      progressTimerRef.current = null;
+    }
+
+    if (isCompleted) {
+      pendingProgressRef.current = null;
+      void recordReadingProgress(payload);
+      return;
+    }
+
+    pendingProgressRef.current = payload;
+    progressTimerRef.current = window.setTimeout(() => {
+      const pending = pendingProgressRef.current;
+      pendingProgressRef.current = null;
+      progressTimerRef.current = null;
+      if (pending) {
+        void recordReadingProgress(pending);
+      }
+    }, 3500);
+  }, [
+    currentPage,
+    manga?.id,
+    activeChapter?.id,
+    activeChapter?.chapterNumber,
+    activeChapter?.title,
+    totalPages,
+    isOnline,
+    recordReadingProgress,
+  ]);
+
+  useEffect(() => {
+    return () => {
+      if (progressTimerRef.current !== null) {
+        window.clearTimeout(progressTimerRef.current);
+        progressTimerRef.current = null;
+      }
+      const pending = pendingProgressRef.current;
+      pendingProgressRef.current = null;
+      if (pending) {
+        void recordReadingProgress({ ...pending, forceRemote: true });
+      }
+    };
+  }, [recordReadingProgress]);
 
   // Navigate to a specific chapter, even if it matches the original route chapterId after continuous scrolling
   const jumpToChapter = useCallback(
     (targetChapterId: string) => {
+      const targetChapter = mangaRef.current?.chapters.find((c) => c.id === targetChapterId);
+      if (targetChapter && !isChapterAllowedForGuest(targetChapter)) {
+        openSignInGate('manga_ch1', { returnTo: `/read/${mangaSlug}/${targetChapterId}` });
+        return;
+      }
       if (targetChapterId === chapterId) {
         setActiveChapterId(targetChapterId);
         setCurrentPage(1);
@@ -774,7 +962,7 @@ export function MangaReaderPage({ mangaSlug, chapterId, onNavigate }: MangaReade
       }
       onNavigate(`/read/${mangaSlug}/${targetChapterId}`);
     },
-    [chapterId, mangaSlug, onNavigate]
+    [chapterId, mangaSlug, onNavigate, isChapterAllowedForGuest, openSignInGate]
   );
 
   // Sync fullscreen state when user exits with Esc or browser controls
@@ -1180,7 +1368,42 @@ export function MangaReaderPage({ mangaSlug, chapterId, onNavigate }: MangaReade
         onClick={handleStageClick}
         className="flex-1 flex flex-col items-center cursor-pointer justify-start px-0 sm:px-6 pt-14 sm:pt-16 pb-24"
       >
-        {loadingPages && streamChapters.length <= 1 ? (
+        {guestLockedChapter ? (
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="text-center p-10 max-w-md my-12 space-y-4 rounded-2xl bg-[#0F101A] border border-white/10"
+          >
+            <div className="w-12 h-12 rounded-full bg-madder-600/15 border border-madder-500/30 flex items-center justify-center mx-auto">
+              <Lock className="w-5 h-5 text-madder-400" />
+            </div>
+            <h2 className="text-lg font-bold text-white">
+              Sign in to read Chapter {guestLockedChapter.chapterNumber}
+            </h2>
+            <p className="text-xs text-slate-400 leading-relaxed">
+              Guests can read Chapter 1 online for free. Sign in or create an account to continue reading the rest of {manga.title}.
+            </p>
+            <div className="flex flex-wrap items-center justify-center gap-3 pt-1">
+              <button
+                type="button"
+                onClick={() =>
+                  openSignInGate('manga_ch1', {
+                    returnTo: `/read/${manga.slug}/${guestLockedChapter.id}`,
+                  })
+                }
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-madder-600 hover:bg-madder-500 text-xs font-semibold text-white transition-colors cursor-pointer"
+              >
+                <span>Sign In / Sign Up</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => onNavigate(`/manga/${manga.slug}`)}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-medium text-slate-200 transition-colors cursor-pointer"
+              >
+                <span>Back to Manga</span>
+              </button>
+            </div>
+          </div>
+        ) : loadingPages && streamChapters.length <= 1 ? (
           <div className="flex flex-col items-center justify-center py-28 space-y-3">
             <Loader2 className="w-9 h-9 text-madder-500 animate-spin" />
             <p className="text-xs font-mono text-slate-400">Loading first pages...</p>
@@ -1279,13 +1502,7 @@ export function MangaReaderPage({ mangaSlug, chapterId, onNavigate }: MangaReade
                             key={p.id}
                             data-chapter-id={entry.chapter.id}
                             data-page-number={p.pageNumber}
-                            ref={(el) => {
-                              if (el) {
-                                pageNodeMapRef.current.set(pageKey, el);
-                              } else {
-                                pageNodeMapRef.current.delete(pageKey);
-                              }
-                            }}
+                            ref={getPageRefCallback(pageKey)}
                             className="relative w-full overflow-hidden"
                           >
                             <ReaderPageImage
@@ -1314,19 +1531,35 @@ export function MangaReaderPage({ mangaSlug, chapterId, onNavigate }: MangaReade
             })}
 
             {/* Rolling Loader & Continuous Next-Chapter Sentinel */}
-            <div ref={scrollSentinelRef} className="w-full h-16 flex items-center justify-center">
+            <div ref={scrollSentinelRef} className="w-full min-h-16 py-4 flex items-center justify-center">
               {upcomingStreamChapter && lastStreamEntry && !lastStreamEntry.loading ? (
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    appendNextChapterToStream(lastStreamEntry.chapter.id);
-                  }}
-                  className="inline-flex items-center gap-2 px-4 py-2 bg-transparent border-0 text-xs font-mono text-slate-400 hover:text-madder-400 cursor-pointer"
-                >
-                  <ArrowDown className="w-3.5 h-3.5 text-madder-400" />
-                  <span>Keep scrolling for Chapter {upcomingStreamChapter.chapterNumber}</span>
-                </button>
+                !isChapterAllowedForGuest(upcomingStreamChapter) ? (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      openSignInGate('manga_ch1', {
+                        returnTo: `/read/${manga.slug}/${upcomingStreamChapter.id}`,
+                      });
+                    }}
+                    className="inline-flex items-center gap-2 px-5 py-2.5 rounded-full bg-madder-600 hover:bg-madder-500 border-0 text-xs font-semibold text-white shadow-lg shadow-madder-950/50 cursor-pointer"
+                  >
+                    <Lock className="w-3.5 h-3.5" />
+                    <span>Sign In to Continue to Chapter {upcomingStreamChapter.chapterNumber}</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      appendNextChapterToStream(lastStreamEntry.chapter.id, true);
+                    }}
+                    className="inline-flex items-center gap-2 px-4 py-2 bg-transparent border-0 text-xs font-mono text-slate-400 hover:text-madder-400 cursor-pointer"
+                  >
+                    <ArrowDown className="w-3.5 h-3.5 text-madder-400" />
+                    <span>Keep scrolling for Chapter {upcomingStreamChapter.chapterNumber}</span>
+                  </button>
+                )
               ) : !upcomingStreamChapter && lastStreamEntry && !lastStreamEntry.loading ? (
                 <div className="py-6 text-center space-y-2">
                   <p className="text-xs font-mono text-slate-400">

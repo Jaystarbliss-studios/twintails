@@ -1,7 +1,7 @@
 export type AnimeType = 'TV Series' | 'Movie' | 'OVA';
 export type AiringStatus = 'Currently Airing' | 'Finished Airing' | 'Upcoming';
 export type WatchlistStatus = 'plan_to_watch' | 'watching' | 'completed' | 'on_hold' | 'dropped';
-export type VideoQuality = '1080p' | '720p' | '480p';
+export type VideoQuality = 'auto' | '1080p' | '720p' | '480p' | '360p' | '240p';
 export type SubtitleLang = 'off' | 'en' | 'ja' | 'es';
 export type AudioTrack = 'sub' | 'dub';
 export type AudioFilter = 'all' | 'sub' | 'dub';
@@ -34,10 +34,14 @@ export interface EpisodeStreamSources {
   url1080p: string;
   url720p: string;
   url480p: string;
+  url360p?: string;
+  url240p?: string;
   embedUrl: string;
   dubUrl1080p?: string;
   dubUrl720p?: string;
   dubUrl480p?: string;
+  dubUrl360p?: string;
+  dubUrl240p?: string;
   dubEmbedUrl?: string;
   licenseNote: string;
 }
@@ -101,6 +105,7 @@ export interface Anime {
   fallbackCoverImage?: string;
   anilistId?: number;
   linkedMangaSlug?: string;
+  linkedNovelSlug?: string;
   broadcastDay?: 'Monday' | 'Tuesday' | 'Wednesday' | 'Thursday' | 'Friday' | 'Saturday' | 'Sunday';
   broadcastTime?: string;
   collections: CollectionTag[];
@@ -147,6 +152,39 @@ export interface AnimeReview {
   rating: number;
   title: string;
   body: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type StudentVerificationStatus = 'none' | 'pending' | 'approved' | 'rejected';
+
+export interface StudentVerificationRequest {
+  uid: string;
+  email: string;
+  displayName: string;
+  fullName: string;
+  studentIdOrCohort: string;
+  verificationNote: string;
+  status: 'pending' | 'approved' | 'rejected';
+  reviewedBy?: string;
+  reviewNote?: string;
+  submittedAt: number;
+  updatedAt: number;
+}
+
+export interface PremiumApplicationEntry {
+  id: string;
+  uid: string;
+  email: string;
+  displayName: string;
+  countryCode: string;
+  currency: string;
+  amountFormatted: string;
+  amountMinor: number;
+  paymentProvider: 'stripe';
+  paymentStatus: 'application_submitted' | 'checkout_pending' | 'active' | 'cancelled';
+  stripeSessionId?: string;
+  note?: string;
   createdAt: number;
   updatedAt: number;
 }

@@ -7,6 +7,7 @@ import React, {
   useRef,
   useState,
 } from 'react';
+import { useAuth } from './AuthContext';
 import { useLibrary } from './LibraryContext';
 import { useOnlineStatus } from '../hooks/useOnlineStatus';
 import { usePWAInstall } from '../hooks/usePWAInstall';
@@ -14,26 +15,37 @@ import {
   clearAllOfflineMedia,
   deleteOfflineEpisode,
   deleteOfflineMangaChapter,
+  deleteOfflineNovelBook,
+  deleteOfflineNovelChapter,
   downloadEpisodeForOffline,
   downloadMangaChapterForOffline,
+  downloadNovelChapterForOffline,
+  getOfflineNovelChapter,
   getOfflineStorageSummary,
   isIndexedDBAvailable,
   listOfflineEpisodes,
   listOfflineMangaChapters,
+  listOfflineNovelChapters,
   type OfflineEpisodeRecord,
   type OfflineMangaChapterRecord,
+  type OfflineNovelChapterRecord,
   type OfflineStorageSummary,
   type SaveOfflineEpisodeParams,
   type SaveOfflineMangaChapterParams,
+  type SaveOfflineNovelChapterParams,
 } from '../lib/offlineStorage';
+import type { LightNovel } from '../types/novel';
+import type { NovelChapterMeta } from '../lib/novels/types';
 import {
+  buildNovelBatchDownloadKey,
   buildOfflineChapterKey,
   buildOfflineEpisodeKey,
+  buildOfflineNovelChapterKey,
 } from '../utils/offlineManifestLogic';
 
 export interface ActiveOfflineDownload {
   id: string;
-  kind: 'episode' | 'manga';
+  kind: 'episode' | 'manga' | 'novel' | 'novel_batch';
   title: string;
   subtitle: string;
   progress: number;
@@ -44,6 +56,14 @@ export interface PWAGateState {
   open: boolean;
   reason: string;
   actionLabel: string;
+}
+
+export interface SaveNovelBatchParams {
+  novel: LightNovel;
+  chapters: NovelChapterMeta[];
+  batchIndex: number;
+  label: string;
+  sourceId?: string;
 }
 
 interface OfflineContextValue {
@@ -63,6 +83,7 @@ interface OfflineContextValue {
   // Offline media catalog (100% local IndexedDB — zero Firestore usage)
   offlineEpisodes: OfflineEpisodeRecord[];
   offlineChapters: OfflineMangaChapterRecord[];
+  offlineNovelChapters: OfflineNovelChapterRecord[];
   storageSummary: OfflineStorageSummary;
   activeDownloads: Record<string, ActiveOfflineDownload>;
   loadingOfflineIndex: boolean;
@@ -77,14 +98,24 @@ interface OfflineContextValue {
     mangaSlug: string,
     chapterId: string
   ) => OfflineMangaChapterRecord | undefined;
+  getSavedNovelChapter: (
+    novelSlug: string,
+    chapterId: string,
+    chapterNumber?: number
+  ) => OfflineNovelChapterRecord | undefined;
+  getSavedNovelChaptersForSlug: (novelSlug: string) => OfflineNovelChapterRecord[];
   getActiveDownload: (id: string) => ActiveOfflineDownload | undefined;
 
   // Actions
   saveEpisodeOffline: (params: Omit<SaveOfflineEpisodeParams, 'signal' | 'onProgress'>) => Promise<void>;
   saveChapterOffline: (params: Omit<SaveOfflineMangaChapterParams, 'signal' | 'onProgress'>) => Promise<void>;
+  saveNovelChapterOffline: (params: Omit<SaveOfflineNovelChapterParams, 'signal'>) => Promise<void>;
+  saveNovelBatchOffline: (params: SaveNovelBatchParams) => Promise<void>;
   cancelOfflineDownload: (id: string) => void;
   removeOfflineEpisode: (id: string) => Promise<void>;
   removeOfflineChapter: (id: string) => Promise<void>;
+  removeOfflineNovelChapter: (id: string) => Promise<void>;
+  removeOfflineNovelBook: (novelSlug: string) => Promise<void>;
   clearAllOfflineDownloads: () => Promise<void>;
   refreshOfflineIndex: () => Promise<void>;
 }
@@ -92,8 +123,10 @@ interface OfflineContextValue {
 const EMPTY_SUMMARY: OfflineStorageSummary = {
   episodeCount: 0,
   mangaChapterCount: 0,
+  novelChapterCount: 0,
   episodeBytes: 0,
   mangaBytes: 0,
+  novelBytes: 0,
   totalOfflineBytes: 0,
   browserUsageBytes: null,
   browserQuotaBytes: null,
@@ -102,19 +135,21 @@ const EMPTY_SUMMARY: OfflineStorageSummary = {
 const OfflineContext = createContext<OfflineContextValue | null>(null);
 
 export function OfflineProvider({ children }: { children: React.ReactNode }) {
+  const { firebaseUser, openSignInGate } = useAuth();
   const { notify } = useLibrary();
   const isOnline = useOnlineStatus();
   const { isInstalled, isInstallable, isIOS, install } = usePWAInstall();
 
   const [offlineEpisodes, setOfflineEpisodes] = useState<OfflineEpisodeRecord[]>([]);
   const [offlineChapters, setOfflineChapters] = useState<OfflineMangaChapterRecord[]>([]);
+  const [offlineNovelChapters, setOfflineNovelChapters] = useState<OfflineNovelChapterRecord[]>([]);
   const [storageSummary, setStorageSummary] = useState<OfflineStorageSummary>(EMPTY_SUMMARY);
   const [loadingOfflineIndex, setLoadingOfflineIndex] = useState<boolean>(true);
   const [activeDownloads, setActiveDownloads] = useState<Record<string, ActiveOfflineDownload>>({});
 
   const [pwaGate, setPwaGate] = useState<PWAGateState>({
     open: false,
-    reason: 'Install the TwinTails app to download and watch episodes or read manga offline.',
+    reason: 'Install the TwinTails app to download and watch episodes or read manga & novels offline.',
     actionLabel: 'Install TwinTails App',
   });
 
@@ -127,13 +162,15 @@ export function OfflineProvider({ children }: { children: React.ReactNode }) {
       return;
     }
     try {
-      const [episodes, chapters, summary] = await Promise.all([
+      const [episodes, chapters, novelChapters, summary] = await Promise.all([
         listOfflineEpisodes(),
         listOfflineMangaChapters(),
+        listOfflineNovelChapters(),
         getOfflineStorageSummary(),
       ]);
       setOfflineEpisodes(episodes);
       setOfflineChapters(chapters);
+      setOfflineNovelChapters(novelChapters);
       setStorageSummary(summary);
     } catch {
       // Ignore transient storage errors
@@ -162,7 +199,7 @@ export function OfflineProvider({ children }: { children: React.ReactNode }) {
       open: true,
       reason:
         reason ||
-        'Install the TwinTails app on your device to download and watch episodes or read manga offline.',
+        'Install the TwinTails app on your device to download and watch episodes or read manga & novels offline.',
       actionLabel: 'Install TwinTails App',
     });
   }, []);
@@ -227,6 +264,29 @@ export function OfflineProvider({ children }: { children: React.ReactNode }) {
       return offlineChapters.find((c) => c.id === key);
     },
     [offlineChapters]
+  );
+
+  const getSavedNovelChapter = useCallback(
+    (novelSlug: string, chapterId: string, chapterNumber?: number) => {
+      const key = buildOfflineNovelChapterKey(novelSlug, chapterId);
+      const exact = offlineNovelChapters.find((c) => c.id === key);
+      if (exact) return exact;
+      if (typeof chapterNumber === 'number' && Number.isFinite(chapterNumber)) {
+        return offlineNovelChapters.find(
+          (c) => c.novelSlug === novelSlug && c.chapterNumber === chapterNumber
+        );
+      }
+      return undefined;
+    },
+    [offlineNovelChapters]
+  );
+
+  const getSavedNovelChaptersForSlug = useCallback(
+    (novelSlug: string) =>
+      offlineNovelChapters
+        .filter((c) => c.novelSlug === novelSlug)
+        .sort((a, b) => a.chapterNumber - b.chapterNumber),
+    [offlineNovelChapters]
   );
 
   const getActiveDownload = useCallback(
@@ -317,6 +377,10 @@ export function OfflineProvider({ children }: { children: React.ReactNode }) {
 
   const saveEpisodeOffline = useCallback(
     async (params: Omit<SaveOfflineEpisodeParams, 'signal' | 'onProgress'>) => {
+      if (!firebaseUser) {
+        openSignInGate('offline_download');
+        return;
+      }
       if (
         !requirePWAForOffline(
           `Install the TwinTails app to save "${params.animeTitle} · Episode ${params.episodeNumber}" and watch offline inside the app.`,
@@ -329,7 +393,7 @@ export function OfflineProvider({ children }: { children: React.ReactNode }) {
       }
       await runEpisodeDownload(params);
     },
-    [requirePWAForOffline, runEpisodeDownload]
+    [firebaseUser, openSignInGate, requirePWAForOffline, runEpisodeDownload]
   );
 
   const runChapterDownload = useCallback(
@@ -399,6 +463,10 @@ export function OfflineProvider({ children }: { children: React.ReactNode }) {
 
   const saveChapterOffline = useCallback(
     async (params: Omit<SaveOfflineMangaChapterParams, 'signal' | 'onProgress'>) => {
+      if (!firebaseUser) {
+        openSignInGate('offline_download');
+        return;
+      }
       if (
         !requirePWAForOffline(
           `Install the TwinTails app to save "${params.manga.title} · Chapter ${params.chapter.chapterNumber}" for offline reading.`,
@@ -411,7 +479,218 @@ export function OfflineProvider({ children }: { children: React.ReactNode }) {
       }
       await runChapterDownload(params);
     },
-    [requirePWAForOffline, runChapterDownload]
+    [firebaseUser, openSignInGate, requirePWAForOffline, runChapterDownload]
+  );
+
+  const runNovelChapterDownload = useCallback(
+    async (params: Omit<SaveOfflineNovelChapterParams, 'signal'>) => {
+      if (!isOnline) {
+        notify('error', 'Connect to the internet to download novel chapters.');
+        return;
+      }
+      const id = buildOfflineNovelChapterKey(params.novel.slug, params.chapter.id);
+      if (abortControllersRef.current.has(id)) return;
+
+      const controller = new AbortController();
+      abortControllersRef.current.set(id, controller);
+
+      setActiveDownloads((prev) => ({
+        ...prev,
+        [id]: {
+          id,
+          kind: 'novel',
+          title: params.novel.title,
+          subtitle: `Chapter ${params.chapter.number}`,
+          progress: 15,
+          phase: 'downloading',
+        },
+      }));
+
+      try {
+        await downloadNovelChapterForOffline({
+          ...params,
+          signal: controller.signal,
+        });
+        await refreshOfflineIndex();
+        notify(
+          'success',
+          `Saved ${params.novel.title} Ch. ${params.chapter.number} for offline reading.`
+        );
+      } catch (err) {
+        if (!controller.signal.aborted) {
+          notify(
+            'error',
+            err instanceof Error
+              ? err.message
+              : 'Unable to save this novel chapter offline right now.'
+          );
+        }
+      } finally {
+        abortControllersRef.current.delete(id);
+        setActiveDownloads((prev) => {
+          if (!prev[id]) return prev;
+          const next = { ...prev };
+          delete next[id];
+          return next;
+        });
+      }
+    },
+    [isOnline, notify, refreshOfflineIndex]
+  );
+
+  const saveNovelChapterOffline = useCallback(
+    async (params: Omit<SaveOfflineNovelChapterParams, 'signal'>) => {
+      if (!firebaseUser) {
+        openSignInGate('offline_download');
+        return;
+      }
+      if (
+        !requirePWAForOffline(
+          `Install the TwinTails app to save "${params.novel.title} · Chapter ${params.chapter.number}" for offline reading.`,
+          () => {
+            void runNovelChapterDownload(params);
+          }
+        )
+      ) {
+        return;
+      }
+      await runNovelChapterDownload(params);
+    },
+    [firebaseUser, openSignInGate, requirePWAForOffline, runNovelChapterDownload]
+  );
+
+  const runNovelBatchDownload = useCallback(
+    async (params: SaveNovelBatchParams) => {
+      if (!isOnline) {
+        notify('error', 'Connect to the internet to download novel chapter packs.');
+        return;
+      }
+      if (params.chapters.length === 0) return;
+
+      const batchKey = buildNovelBatchDownloadKey(params.novel.slug, params.batchIndex);
+      if (abortControllersRef.current.has(batchKey)) return;
+
+      const controller = new AbortController();
+      abortControllersRef.current.set(batchKey, controller);
+
+      const total = params.chapters.length;
+      setActiveDownloads((prev) => ({
+        ...prev,
+        [batchKey]: {
+          id: batchKey,
+          kind: 'novel_batch',
+          title: params.novel.title,
+          subtitle: `${params.label} (0/${total})`,
+          progress: 2,
+          phase: 'preparing',
+        },
+      }));
+
+      let completed = 0;
+      let savedNow = 0;
+      let failed = 0;
+      let cursor = 0;
+
+      const updateBatchProgress = () => {
+        const pct = Math.min(99, Math.max(2, Math.round((completed / total) * 100)));
+        setActiveDownloads((prev) => {
+          const existing = prev[batchKey];
+          if (!existing) return prev;
+          return {
+            ...prev,
+            [batchKey]: {
+              ...existing,
+              subtitle: `${params.label} (${completed}/${total})`,
+              progress: pct,
+              phase: 'downloading',
+            },
+          };
+        });
+      };
+
+      const worker = async () => {
+        while (!controller.signal.aborted) {
+          const idx = cursor;
+          cursor += 1;
+          if (idx >= total) return;
+
+          const ch = params.chapters[idx];
+          try {
+            const alreadySaved = await getOfflineNovelChapter(params.novel.slug, ch.id);
+            if (!alreadySaved) {
+              await downloadNovelChapterForOffline({
+                novel: params.novel,
+                chapter: ch,
+                sourceId: ch.sourceId || params.sourceId,
+                signal: controller.signal,
+              });
+              savedNow += 1;
+            }
+          } catch {
+            if (!controller.signal.aborted) {
+              failed += 1;
+            }
+          } finally {
+            completed += 1;
+            updateBatchProgress();
+            if (completed % 5 === 0) {
+              void refreshOfflineIndex();
+            }
+          }
+        }
+      };
+
+      try {
+        await Promise.all([worker(), worker()]);
+        await refreshOfflineIndex();
+
+        if (!controller.signal.aborted) {
+          if (failed === 0) {
+            notify(
+              'success',
+              `Saved ${params.novel.title} (${params.label}) for offline reading.`
+            );
+          } else if (savedNow > 0 || completed > failed) {
+            notify(
+              'info',
+              `Saved ${total - failed} of ${total} chapters in ${params.label}. ${failed} unavailable from source.`
+            );
+          } else {
+            notify('error', `Could not download chapters in ${params.label} from external sources.`);
+          }
+        }
+      } finally {
+        abortControllersRef.current.delete(batchKey);
+        setActiveDownloads((prev) => {
+          if (!prev[batchKey]) return prev;
+          const next = { ...prev };
+          delete next[batchKey];
+          return next;
+        });
+      }
+    },
+    [isOnline, notify, refreshOfflineIndex]
+  );
+
+  const saveNovelBatchOffline = useCallback(
+    async (params: SaveNovelBatchParams) => {
+      if (!firebaseUser) {
+        openSignInGate('offline_download');
+        return;
+      }
+      if (
+        !requirePWAForOffline(
+          `Install the TwinTails app to download "${params.novel.title} (${params.label})" for offline reading.`,
+          () => {
+            void runNovelBatchDownload(params);
+          }
+        )
+      ) {
+        return;
+      }
+      await runNovelBatchDownload(params);
+    },
+    [firebaseUser, openSignInGate, requirePWAForOffline, runNovelBatchDownload]
   );
 
   const removeOfflineEpisode = useCallback(
@@ -428,6 +707,24 @@ export function OfflineProvider({ children }: { children: React.ReactNode }) {
       await deleteOfflineMangaChapter(id);
       await refreshOfflineIndex();
       notify('info', 'Removed offline manga chapter from device storage.');
+    },
+    [notify, refreshOfflineIndex]
+  );
+
+  const removeOfflineNovelChapter = useCallback(
+    async (id: string) => {
+      await deleteOfflineNovelChapter(id);
+      await refreshOfflineIndex();
+      notify('info', 'Removed offline novel chapter from device storage.');
+    },
+    [notify, refreshOfflineIndex]
+  );
+
+  const removeOfflineNovelBook = useCallback(
+    async (novelSlug: string) => {
+      await deleteOfflineNovelBook(novelSlug);
+      await refreshOfflineIndex();
+      notify('info', 'Removed offline novel chapters from device storage.');
     },
     [notify, refreshOfflineIndex]
   );
@@ -456,17 +753,24 @@ export function OfflineProvider({ children }: { children: React.ReactNode }) {
       requirePWAForOffline,
       offlineEpisodes,
       offlineChapters,
+      offlineNovelChapters,
       storageSummary,
       activeDownloads,
       loadingOfflineIndex,
       getSavedEpisode,
       getSavedChapter,
+      getSavedNovelChapter,
+      getSavedNovelChaptersForSlug,
       getActiveDownload,
       saveEpisodeOffline,
       saveChapterOffline,
+      saveNovelChapterOffline,
+      saveNovelBatchOffline,
       cancelOfflineDownload,
       removeOfflineEpisode,
       removeOfflineChapter,
+      removeOfflineNovelChapter,
+      removeOfflineNovelBook,
       clearAllOfflineDownloads,
       refreshOfflineIndex,
     }),
@@ -482,17 +786,24 @@ export function OfflineProvider({ children }: { children: React.ReactNode }) {
       requirePWAForOffline,
       offlineEpisodes,
       offlineChapters,
+      offlineNovelChapters,
       storageSummary,
       activeDownloads,
       loadingOfflineIndex,
       getSavedEpisode,
       getSavedChapter,
+      getSavedNovelChapter,
+      getSavedNovelChaptersForSlug,
       getActiveDownload,
       saveEpisodeOffline,
       saveChapterOffline,
+      saveNovelChapterOffline,
+      saveNovelBatchOffline,
       cancelOfflineDownload,
       removeOfflineEpisode,
       removeOfflineChapter,
+      removeOfflineNovelChapter,
+      removeOfflineNovelBook,
       clearAllOfflineDownloads,
       refreshOfflineIndex,
     ]

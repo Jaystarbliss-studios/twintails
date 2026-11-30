@@ -24,11 +24,17 @@ export function HomePage({ onNavigate }: HomePageProps) {
     fetchOrGetAnimeBySlug,
   } = useLibrary();
 
+  const attemptedAnimeHydrationRef = React.useRef<Set<string>>(new Set());
+
   React.useEffect(() => {
     const knownIds = new Set(allKnownAnime.map((a) => a.id));
     for (const h of watchHistory) {
-      if (!knownIds.has(h.animeId) && h.animeId.startsWith('anilist-')) {
-        knownIds.add(h.animeId);
+      if (
+        !knownIds.has(h.animeId) &&
+        h.animeId.startsWith('anilist-') &&
+        !attemptedAnimeHydrationRef.current.has(h.animeId)
+      ) {
+        attemptedAnimeHydrationRef.current.add(h.animeId);
         void fetchOrGetAnimeBySlug(h.animeId);
       }
     }

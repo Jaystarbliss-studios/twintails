@@ -8,8 +8,8 @@ interface MobileBottomNavProps {
 
 const MOBILE_TABS = [
   { label: 'Home', path: '/', icon: Home },
-  { label: 'Anime', path: '/anime', icon: Compass },
-  { label: 'Manga', path: '/manga', icon: BookOpen },
+  { label: 'Explore', path: '/anime', icon: Compass },
+  { label: 'Read', path: '/manga', icon: BookOpen },
   { label: 'Downloads', path: '/downloads', icon: Download },
   { label: 'My List', path: '/my-list', icon: Bookmark },
 ] as const;
@@ -28,7 +28,12 @@ export function MobileBottomNav({ currentPath, onNavigate }: MobileBottomNavProp
       );
     }
     if (path === '/manga') {
-      return currentPath.startsWith('/manga') || currentPath.startsWith('/read');
+      return (
+        currentPath.startsWith('/manga') ||
+        currentPath.startsWith('/read') ||
+        currentPath.startsWith('/novel') ||
+        currentPath.startsWith('/read-novel')
+      );
     }
     return currentPath.startsWith(path);
   };

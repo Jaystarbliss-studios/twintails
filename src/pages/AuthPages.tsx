@@ -5,6 +5,7 @@ import { useLibrary } from '../context/LibraryContext';
 import { ASSETS } from '../data/animeCatalog';
 import { validateAuthCredentials } from '../utils/catalogLogic';
 import { BrandLogo } from '../components/BrandLogo';
+import { consumeSignInReturnPath } from '../components/SignInGateModal';
 
 interface AuthPageProps {
   mode: 'login' | 'register' | 'reset';
@@ -43,11 +44,11 @@ export function AuthPage({ mode, onNavigate }: AuthPageProps) {
       if (mode === 'login') {
         await loginWithEmail(email, password);
         notify('success', 'Welcome back to TwinTails.');
-        onNavigate('/');
+        onNavigate(consumeSignInReturnPath());
       } else if (mode === 'register') {
         await registerWithEmail(email, password, displayName);
         notify('success', 'Account created! Welcome to TwinTails.');
-        onNavigate('/');
+        onNavigate(consumeSignInReturnPath());
       } else {
         await resetPassword(email);
         setSuccessMsg(
@@ -68,7 +69,7 @@ export function AuthPage({ mode, onNavigate }: AuthPageProps) {
     try {
       await loginWithGoogle();
       notify('success', 'Signed in with Google.');
-      onNavigate('/');
+      onNavigate(consumeSignInReturnPath());
     } catch (err) {
       setErrorMsg(formatFirebaseAuthError(err).message);
     } finally {

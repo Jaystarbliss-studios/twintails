@@ -5,6 +5,9 @@ import {
 } from '../data/animeCatalog';
 import { useAuth } from './AuthContext';
 import {
+  fetchAnimeCatalogOverridesCached,
+  fetchSiteCatalogSettingsCached,
+  fetchVideoSourcesCached,
   removeWatchlistEntry,
   saveAnimeCatalogItem,
   saveAuthorizedVideoSource,
@@ -81,7 +84,10 @@ interface LibraryContextValue {
   setWatchlistCollection: (animeId: string, customCollection: string) => Promise<void>;
   toggleFavorite: (animeId: string) => Promise<void>;
   removeFromWatchlist: (animeId: string) => Promise<void>;
-  recordPlaybackProgress: (entry: Omit<WatchHistoryEntry, 'userId' | 'lastWatchedAt'>) => Promise<void>;
+  recordPlaybackProgress: (
+    entry: Omit<WatchHistoryEntry, 'userId' | 'lastWatchedAt'>,
+    options?: { forceRemote?: boolean }
+  ) => Promise<void>;
   getEpisodeProgress: (animeId: string, episodeId: string) => WatchHistoryEntry | undefined;
   saveVideoSourceOverride: (animeId: string, episodeId: string, source: EpisodeStreamSources) => Promise<void>;
   saveAdminAnime: (anime: Anime) => Promise<void>;
@@ -117,11 +123,12 @@ const INITIAL_NOTIFICATIONS: AppNotification[] = [
 const LibraryContext = createContext<LibraryContextValue | null>(null);
 
 export function LibraryProvider({ children }: { children: React.ReactNode }) {
-  const { firebaseUser } = useAuth();
+  const { firebaseUser, isAdmin } = useAuth();
   const [catalogOverrides, setCatalogOverrides] = useState<Anime[]>([]);
   const [liveSeasonsMap, setLiveSeasonsMap] = useState<Record<string, ResolvedSeasonInfo[]>>({});
   const [loadingSeasonsIds, setLoadingSeasonsIds] = useState<Record<string, boolean>>({});
   const fetchedSeasonsRef = useRef<Set<string>>(new Set());
+  const lastRemoteWatchSyncRef = useRef<Record<string, number>>({});
   const [managedGenres, setManagedGenres] = useState<string[] | null>(null);
   const [watchlist, setWatchlist] = useState<WatchlistEntry[]>([]);
   const [watchHistory, setWatchHistory] = useState<WatchHistoryEntry[]>(() => {
@@ -215,33 +222,52 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
-  // Subscribe globally to live Admin-managed anime catalog, genres, and video sources
+  // Load admin-managed anime catalog, genres, and video sources:
+  // Admins subscribe live; regular viewers & guests use 15-min cached reads (0 always-on listeners).
   useEffect(() => {
-    const unsubCatalog = subscribeAnimeCatalogOverrides(
-      (items) => setCatalogOverrides(items),
-      () => {
-        // Non-fatal fallback to bundled catalog
-      }
-    );
-    const unsubSettings = subscribeSiteCatalogSettings(
-      (genres) => setManagedGenres(genres),
-      () => {
-        // Non-fatal fallback to default ALL_GENRES
-      }
-    );
-    const unsubSources = subscribeVideoSources(
-      (map) => setVideoSourcesMap(map),
-      () => {
-        // Non-fatal fallback to bundled catalog sources
-      }
-    );
+    if (isAdmin) {
+      const unsubCatalog = subscribeAnimeCatalogOverrides(
+        (items) => setCatalogOverrides(items),
+        () => {
+          // Non-fatal fallback to bundled catalog
+        }
+      );
+      const unsubSettings = subscribeSiteCatalogSettings(
+        (genres) => setManagedGenres(genres),
+        () => {
+          // Non-fatal fallback to default ALL_GENRES
+        }
+      );
+      const unsubSources = subscribeVideoSources(
+        (map) => setVideoSourcesMap(map),
+        () => {
+          // Non-fatal fallback to bundled catalog sources
+        }
+      );
+
+      return () => {
+        unsubCatalog();
+        unsubSettings();
+        unsubSources();
+      };
+    }
+
+    let cancelled = false;
+    void Promise.allSettled([
+      fetchAnimeCatalogOverridesCached(),
+      fetchSiteCatalogSettingsCached(),
+      fetchVideoSourcesCached(),
+    ]).then(([catalogRes, settingsRes, sourcesRes]) => {
+      if (cancelled) return;
+      if (catalogRes.status === 'fulfilled') setCatalogOverrides(catalogRes.value);
+      if (settingsRes.status === 'fulfilled') setManagedGenres(settingsRes.value);
+      if (sourcesRes.status === 'fulfilled') setVideoSourcesMap(sourcesRes.value);
+    });
 
     return () => {
-      unsubCatalog();
-      unsubSettings();
-      unsubSources();
+      cancelled = true;
     };
-  }, []);
+  }, [isAdmin]);
 
   // Subscribe to authenticated user's Watchlist and Watch History
   useEffect(() => {
@@ -523,26 +549,42 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
   );
 
   const recordPlaybackProgress = useCallback(
-    async (entry: Omit<WatchHistoryEntry, 'userId' | 'lastWatchedAt'>) => {
+    async (
+      entry: Omit<WatchHistoryEntry, 'userId' | 'lastWatchedAt'>,
+      options?: { forceRemote?: boolean }
+    ) => {
       const now = Date.now();
-      if (!firebaseUser) {
-        setWatchHistory((prev) => {
-          const filtered = prev.filter(
-            (h) => !(h.animeId === entry.animeId && h.episodeId === entry.episodeId)
-          );
-          const next: WatchHistoryEntry[] = [
-            { ...entry, userId: 'guest', lastWatchedAt: now },
-            ...filtered,
-          ].slice(0, 40);
+      const actorId = firebaseUser ? firebaseUser.uid : 'guest';
+
+      setWatchHistory((prev) => {
+        const filtered = prev.filter(
+          (h) => !(h.animeId === entry.animeId && h.episodeId === entry.episodeId)
+        );
+        const next: WatchHistoryEntry[] = [
+          { ...entry, userId: actorId, lastWatchedAt: now },
+          ...filtered,
+        ].slice(0, firebaseUser ? 250 : 40);
+        if (!firebaseUser) {
           try {
             localStorage.setItem(LOCAL_HISTORY_KEY, JSON.stringify(next));
           } catch {
             // ignore
           }
-          return next;
-        });
-        return;
-      }
+        }
+        return next;
+      });
+
+      if (!firebaseUser) return;
+
+      const syncKey = `${firebaseUser.uid}__${entry.animeId}__${entry.episodeId}`;
+      const lastSync = lastRemoteWatchSyncRef.current[syncKey] || 0;
+      const shouldSyncRemote =
+        Boolean(options?.forceRemote) ||
+        Boolean(entry.completed) ||
+        now - lastSync >= 45_000;
+
+      if (!shouldSyncRemote) return;
+      lastRemoteWatchSyncRef.current[syncKey] = now;
 
       await saveWatchProgress({
         ...entry,
@@ -611,49 +653,84 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
     [firebaseUser, notify]
   );
 
-  return (
-    <LibraryContext.Provider
-      value={{
-        catalog,
-        allKnownAnime,
-        heroFeaturedAnime,
-        activeGenres,
-        recentSearches,
-        addRecentSearch,
-        removeRecentSearch,
-        clearRecentSearches,
-        getAnimeBySlug,
-        cacheExternalAnime,
-        fetchOrGetAnimeBySlug,
-        loadLiveSeasons,
-        isLoadingLiveSeasons,
-        getEpisodeById,
-        watchlist,
-        customCollections,
-        watchHistory,
-        videoSourcesMap,
-        notifications,
-        toasts,
-        notify,
-        dismissToast,
-        markNotificationRead,
-        markAllNotificationsRead,
-        getWatchlistEntry,
-        setWatchlistStatus,
-        setWatchlistCollection,
-        toggleFavorite,
-        removeFromWatchlist,
-        recordPlaybackProgress,
-        getEpisodeProgress,
-        saveVideoSourceOverride,
-        saveAdminAnime,
-        deleteAdminAnime,
-        saveManagedGenres,
-      }}
-    >
-      {children}
-    </LibraryContext.Provider>
+  const value = useMemo<LibraryContextValue>(
+    () => ({
+      catalog,
+      allKnownAnime,
+      heroFeaturedAnime,
+      activeGenres,
+      recentSearches,
+      addRecentSearch,
+      removeRecentSearch,
+      clearRecentSearches,
+      getAnimeBySlug,
+      cacheExternalAnime,
+      fetchOrGetAnimeBySlug,
+      loadLiveSeasons,
+      isLoadingLiveSeasons,
+      getEpisodeById,
+      watchlist,
+      customCollections,
+      watchHistory,
+      videoSourcesMap,
+      notifications,
+      toasts,
+      notify,
+      dismissToast,
+      markNotificationRead,
+      markAllNotificationsRead,
+      getWatchlistEntry,
+      setWatchlistStatus,
+      setWatchlistCollection,
+      toggleFavorite,
+      removeFromWatchlist,
+      recordPlaybackProgress,
+      getEpisodeProgress,
+      saveVideoSourceOverride,
+      saveAdminAnime,
+      deleteAdminAnime,
+      saveManagedGenres,
+    }),
+    [
+      catalog,
+      allKnownAnime,
+      heroFeaturedAnime,
+      activeGenres,
+      recentSearches,
+      addRecentSearch,
+      removeRecentSearch,
+      clearRecentSearches,
+      getAnimeBySlug,
+      cacheExternalAnime,
+      fetchOrGetAnimeBySlug,
+      loadLiveSeasons,
+      isLoadingLiveSeasons,
+      getEpisodeById,
+      watchlist,
+      customCollections,
+      watchHistory,
+      videoSourcesMap,
+      notifications,
+      toasts,
+      notify,
+      dismissToast,
+      markNotificationRead,
+      markAllNotificationsRead,
+      getWatchlistEntry,
+      setWatchlistStatus,
+      setWatchlistCollection,
+      toggleFavorite,
+      removeFromWatchlist,
+      recordPlaybackProgress,
+      getEpisodeProgress,
+      saveVideoSourceOverride,
+      saveAdminAnime,
+      deleteAdminAnime,
+      saveManagedGenres,
+    ]
   );
+
+  return <LibraryContext.Provider value={value}>{children}</LibraryContext.Provider>;
 }
 
 export function useLibrary(): LibraryContextValue {

@@ -14,11 +14,13 @@ import {
   Star,
   Trash2,
   BookOpen,
+  BookText,
   X,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useLibrary } from '../context/LibraryContext';
 import { useManga } from '../context/MangaContext';
+import { useNovel } from '../context/NovelContext';
 import { useOffline } from '../context/OfflineContext';
 import {
   deleteAnimeReview,
@@ -63,6 +65,7 @@ export function AnimeDetailPage({ slug, onNavigate }: AnimeDetailPageProps) {
     notify,
   } = useLibrary();
   const { getMangaBySlug, fetchOrGetMangaBySlug } = useManga();
+  const { getNovelsForAnime, fetchRelatedNovelsForMedia } = useNovel();
   const {
     getSavedEpisode,
     getActiveDownload,
@@ -71,6 +74,9 @@ export function AnimeDetailPage({ slug, onNavigate }: AnimeDetailPageProps) {
   } = useOffline();
 
   const [loadingExternal, setLoadingExternal] = useState(false);
+  const [liveRelatedNovels, setLiveRelatedNovels] = useState<
+    ReturnType<typeof getNovelsForAnime>
+  >([]);
   const anime = useMemo(() => getAnimeBySlug(slug), [getAnimeBySlug, slug]);
 
   useEffect(() => {
@@ -94,7 +100,43 @@ export function AnimeDetailPage({ slug, onNavigate }: AnimeDetailPageProps) {
     }
   }, [anime?.linkedMangaSlug, getMangaBySlug, fetchOrGetMangaBySlug]);
 
+  useEffect(() => {
+    if (!anime) {
+      setLiveRelatedNovels([]);
+      return;
+    }
+    let cancelled = false;
+    const slugIdMatch = anime.slug.match(/anilist-(\d+)/i);
+    const anilistId = anime.anilistId || (slugIdMatch ? Number(slugIdMatch[1]) : undefined);
+    void fetchRelatedNovelsForMedia({
+      anilistId,
+      title: anime.title,
+      mediaType: 'ANIME',
+    }).then((found) => {
+      if (!cancelled) setLiveRelatedNovels(found);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [anime?.id, anime?.slug, anime?.title, anime?.anilistId, fetchRelatedNovelsForMedia]);
+
   const linkedManga = anime?.linkedMangaSlug ? getMangaBySlug(anime.linkedMangaSlug) : undefined;
+  const relatedNovels = useMemo(() => {
+    if (!anime) return [];
+    const local = getNovelsForAnime(anime.slug, anime.linkedNovelSlug);
+    const merged = [...local];
+    const seen = new Set(
+      local.map((n) => (n.anilistId ? `al:${n.anilistId}` : `slug:${n.slug}`))
+    );
+    for (const item of liveRelatedNovels) {
+      const key = item.anilistId ? `al:${item.anilistId}` : `slug:${item.slug}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        merged.push(item);
+      }
+    }
+    return merged;
+  }, [anime, getNovelsForAnime, liveRelatedNovels]);
 
   const [coverImgSrc, setCoverImgSrc] = useState(anime?.coverImage || '');
   const [posterImgSrc, setPosterImgSrc] = useState(anime?.posterImage || '');
@@ -581,41 +623,103 @@ export function AnimeDetailPage({ slug, onNavigate }: AnimeDetailPageProps) {
           </div>
         </section>
 
-        {/* Read the Original Manga Banner */}
-        {linkedManga && (
-          <section className="border-y border-white/[0.08] py-5">
-            <div className="flex flex-col sm:flex-row items-center justify-between gap-5">
-              <div className="flex items-center gap-4 w-full sm:w-auto">
-                <div className="relative w-16 sm:w-20 aspect-[3/4] rounded-xl overflow-hidden shrink-0 bg-black/60">
-                  <img
-                    src={linkedManga.coverImage}
-                    alt={linkedManga.title}
-                    referrerPolicy="no-referrer"
-                    className="w-full h-full object-cover"
-                  />
+        {/* Read the Original Manga & Related Light Novels Section */}
+        {(linkedManga || relatedNovels.length > 0) && (
+          <section className="border-y border-white/[0.08] py-5 space-y-5">
+            {linkedManga && (
+              <div className="flex flex-col sm:flex-row items-center justify-between gap-5">
+                <div className="flex items-center gap-4 w-full sm:w-auto">
+                  <div className="relative w-16 sm:w-20 aspect-[3/4] rounded-xl overflow-hidden shrink-0 bg-black/60">
+                    <img
+                      src={linkedManga.coverImage}
+                      alt={linkedManga.title}
+                      referrerPolicy="no-referrer"
+                      className="w-full h-full object-cover"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <span className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-madder-400">
+                      <BookOpen className="w-3.5 h-3.5" />
+                      Original Manga Available
+                    </span>
+                    <h3 className="text-lg sm:text-xl font-display font-bold text-white">
+                      Read the {linkedManga.title} Manga on TwinTails
+                    </h3>
+                    <p className="text-xs text-slate-300 font-mono">
+                      By {linkedManga.author} · {linkedManga.totalChapters} Chapters · {linkedManga.publicationStatus} · ★ {linkedManga.communityRating.toFixed(1)}
+                    </p>
+                  </div>
                 </div>
-                <div className="space-y-1">
-                  <span className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-madder-400">
-                    <BookOpen className="w-3.5 h-3.5" />
-                    Original Manga Available
-                  </span>
-                  <h3 className="text-lg sm:text-xl font-display font-bold text-white">
-                    Read the {linkedManga.title} Manga on TwinTails
-                  </h3>
-                  <p className="text-xs text-slate-300 font-mono">
-                    By {linkedManga.author} · {linkedManga.totalChapters} Chapters · {linkedManga.publicationStatus} · ★ {linkedManga.communityRating.toFixed(1)}
-                  </p>
+                <button
+                  type="button"
+                  onClick={() => onNavigate(`/manga/${linkedManga.slug}`)}
+                  className="inline-flex items-center gap-2 p-0 bg-transparent border-0 text-sm font-semibold text-madder-400 hover:text-madder-300 transition-colors shrink-0 cursor-pointer"
+                >
+                  <BookOpen className="w-4 h-4" />
+                  <span>Read Manga</span>
+                </button>
+              </div>
+            )}
+
+            {linkedManga && relatedNovels.length > 0 && (
+              <div className="border-t border-white/[0.06]" />
+            )}
+
+            {relatedNovels.map((novel) => (
+              <div
+                key={novel.id}
+                onClick={() => onNavigate(`/novel/${novel.slug}`)}
+                role="button"
+                tabIndex={0}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    onNavigate(`/novel/${novel.slug}`);
+                  }
+                }}
+                className="flex flex-col sm:flex-row items-center justify-between gap-5 cursor-pointer group"
+              >
+                <div className="flex items-center gap-4 w-full sm:w-auto">
+                  <div className="relative w-16 sm:w-20 aspect-[3/4] rounded-xl overflow-hidden shrink-0 bg-black/60">
+                    <img
+                      src={novel.coverUrl}
+                      alt={novel.title}
+                      referrerPolicy="no-referrer"
+                      className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-105"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <span className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-amber-400">
+                      <BookText className="w-3.5 h-3.5" />
+                      Related Novel
+                    </span>
+                    <h3 className="text-lg sm:text-xl font-display font-bold text-white group-hover:text-madder-400 transition-colors">
+                      Read {novel.title} on TwinTails
+                    </h3>
+                    <p className="text-xs text-slate-300 font-mono">
+                      By {novel.author}
+                      {novel.volumesCount > 0
+                        ? ` · ${novel.volumesCount} ${novel.volumesCount === 1 ? 'Volume' : 'Volumes'}`
+                        : ''}{' '}
+                      · {novel.status} · ★ {novel.rating.toFixed(1)}
+                    </p>
+                  </div>
+                </div>
+                <div className="flex items-center gap-4 shrink-0">
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onNavigate(`/novel/${novel.slug}`);
+                    }}
+                    className="inline-flex items-center gap-2 p-0 bg-transparent border-0 text-sm font-semibold text-madder-400 hover:text-madder-300 transition-colors cursor-pointer"
+                  >
+                    <BookText className="w-4 h-4" />
+                    <span>Read Novel</span>
+                  </button>
                 </div>
               </div>
-              <button
-                type="button"
-                onClick={() => onNavigate(`/manga/${linkedManga.slug}`)}
-                className="inline-flex items-center gap-2 p-0 bg-transparent border-0 text-sm font-semibold text-madder-400 hover:text-madder-300 transition-colors shrink-0 cursor-pointer"
-              >
-                <BookOpen className="w-4 h-4" />
-                <span>Read Manga</span>
-              </button>
-            </div>
+            ))}
           </section>
         )}
 

@@ -1,7 +1,12 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  Award,
+  BarChart3,
   BookOpen,
   Check,
+  ChevronDown,
+  ChevronUp,
+  CreditCard,
   Film,
   Layers,
   MessageSquare,
@@ -17,6 +22,18 @@ import {
   Video,
   X,
 } from 'lucide-react';
+import {
+  Area,
+  AreaChart,
+  Bar,
+  BarChart,
+  CartesianGrid,
+  Cell,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from 'recharts';
 import { ALL_GENRES } from '../data/animeCatalog';
 import { MANGA_GENRES } from '../data/mangaCatalog';
 import { useAuth } from '../context/AuthContext';
@@ -24,14 +41,19 @@ import { useLibrary } from '../context/LibraryContext';
 import { useManga } from '../context/MangaContext';
 import { ADMIN_EMAIL, isPrimaryAdminEmail, normalizeEmail, uploadMediaAsset } from '../lib/firebase';
 import {
+  assignOrRevokeVerifiedStudentBadgeByAdmin,
   deleteReviewById,
   grantAdminByEmail,
+  reviewStudentVerificationByAdmin,
   revokeAdminByEmail,
   setAdminRole,
   subscribeAdminEmails,
   subscribeAdminRegistry,
+  subscribeAllPremiumApplications,
   subscribeAllReviews,
+  subscribeAllStudentVerifications,
   subscribeAllUsers,
+  subscribeVerifiedStudentsRegistry,
   updateUserAccountStatus,
   type AdminEmailEntry,
 } from '../lib/firestoreService';
@@ -46,7 +68,9 @@ import type {
   AnimeType,
   CollectionTag,
   Episode,
+  PremiumApplicationEntry,
   Season,
+  StudentVerificationRequest,
   UserProfile,
 } from '../types/anime';
 import type {
@@ -66,7 +90,7 @@ interface AdminDashboardPageProps {
   onNavigate: (path: string) => void;
 }
 
-type AdminTab = 'anime' | 'manga' | 'genres' | 'reviews' | 'users';
+type AdminTab = 'anime' | 'manga' | 'genres' | 'reviews' | 'users' | 'students';
 
 async function compressImageFile(file: File, maxWidth: number): Promise<string> {
   const objectUrl = URL.createObjectURL(file);
@@ -273,13 +297,17 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
   const [reviewFilter, setReviewFilter] = useState('');
   const [confirmDeleteReviewId, setConfirmDeleteReviewId] = useState<string | null>(null);
 
-  // Users & Roles state
+  // Users, Roles, Student Verifications & Premium Applications state
   const [usersList, setUsersList] = useState<UserProfile[]>([]);
   const [adminUids, setAdminUids] = useState<Set<string>>(new Set());
   const [adminEmails, setAdminEmails] = useState<AdminEmailEntry[]>([]);
   const [newAdminEmail, setNewAdminEmail] = useState('');
   const [savingAdminEmail, setSavingAdminEmail] = useState(false);
   const [userSearch, setUserSearch] = useState('');
+  const [studentRequests, setStudentRequests] = useState<StudentVerificationRequest[]>([]);
+  const [verifiedStudentUids, setVerifiedStudentUids] = useState<Set<string>>(new Set());
+  const [premiumApplications, setPremiumApplications] = useState<PremiumApplicationEntry[]>([]);
+  const [showAnalytics, setShowAnalytics] = useState(true);
 
   useEffect(() => {
     if (!isAdmin) return;
@@ -291,12 +319,27 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
     const unsubUsers = subscribeAllUsers((list) => setUsersList(list), ignoreError);
     const unsubAdmins = subscribeAdminRegistry((uids) => setAdminUids(uids), ignoreError);
     const unsubAdminEmails = subscribeAdminEmails((list) => setAdminEmails(list), ignoreError);
+    const unsubStudentReqs = subscribeAllStudentVerifications(
+      (list) => setStudentRequests(list),
+      ignoreError
+    );
+    const unsubVerifiedStudents = subscribeVerifiedStudentsRegistry(
+      (uids) => setVerifiedStudentUids(uids),
+      ignoreError
+    );
+    const unsubPremiumApps = subscribeAllPremiumApplications(
+      (list) => setPremiumApplications(list),
+      ignoreError
+    );
     return () => {
       unsubReviews();
       unsubMangaReviews();
       unsubUsers();
       unsubAdmins();
       unsubAdminEmails();
+      unsubStudentReqs();
+      unsubVerifiedStudents();
+      unsubPremiumApps();
     };
   }, [isAdmin]);
 
@@ -372,6 +415,123 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
         u.uid.toLowerCase().includes(q)
     );
   }, [usersList, userSearch]);
+
+  const analyticsActivityTimeline = useMemo(() => {
+    const now = Date.now();
+    const weekMs = 7 * 24 * 60 * 60 * 1000;
+    const buckets: Array<{
+      label: string;
+      startMs: number;
+      endMs: number;
+      users: number;
+      reviews: number;
+      requests: number;
+    }> = [];
+
+    for (let i = 5; i >= 0; i -= 1) {
+      const endMs = now - i * weekMs;
+      const startMs = endMs - weekMs;
+      const d = new Date(endMs);
+      const label = i === 0 ? 'Now' : d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+      buckets.push({
+        label,
+        startMs,
+        endMs,
+        users: 0,
+        reviews: 0,
+        requests: 0,
+      });
+    }
+
+    const assignBucket = (ts: number | undefined): number => {
+      if (!ts || !Number.isFinite(ts)) return buckets.length - 1;
+      for (let i = 0; i < buckets.length; i += 1) {
+        if (ts >= buckets[i].startMs && ts <= buckets[i].endMs) return i;
+      }
+      return ts < buckets[0].startMs ? 0 : buckets.length - 1;
+    };
+
+    for (const u of usersList) {
+      const idx = assignBucket(u.createdAt);
+      buckets[idx].users += 1;
+    }
+    for (const r of allReviews) {
+      const idx = assignBucket(r.createdAt);
+      buckets[idx].reviews += 1;
+    }
+    for (const r of allMangaReviews) {
+      const idx = assignBucket(r.createdAt);
+      buckets[idx].reviews += 1;
+    }
+    for (const req of studentRequests) {
+      const idx = assignBucket(req.submittedAt);
+      buckets[idx].requests += 1;
+    }
+
+    return buckets.map(({ label, users, reviews, requests }) => ({
+      label,
+      users,
+      reviews,
+      requests,
+    }));
+  }, [usersList, allReviews, allMangaReviews, studentRequests]);
+
+  const analyticsMemberBreakdown = useMemo(() => {
+    const adminKeys = new Set<string>(Array.from(adminUids));
+    for (const entry of adminEmails) {
+      const norm = normalizeEmail(entry.email);
+      const matchedUser = usersList.find((u) => normalizeEmail(u.email) === norm);
+      adminKeys.add(matchedUser ? matchedUser.uid : `email:${norm}`);
+    }
+
+    const activeCount = usersList.filter((u) => u.accountStatus !== 'suspended').length;
+    const suspendedCount = usersList.filter((u) => u.accountStatus === 'suspended').length;
+    const pendingStudents = studentRequests.filter((r) => r.status === 'pending').length;
+
+    return [
+      { label: 'Active', count: activeCount, color: '#10B981' },
+      { label: 'Students', count: verifiedStudentUids.size, color: '#C4253B' },
+      { label: 'Pending', count: pendingStudents, color: '#F59E0B' },
+      { label: 'Premium', count: premiumApplications.length, color: '#38BDF8' },
+      { label: 'Admins', count: adminKeys.size, color: '#A855F7' },
+      { label: 'Suspended', count: suspendedCount, color: '#64748B' },
+    ];
+  }, [
+    usersList,
+    verifiedStudentUids,
+    studentRequests,
+    premiumApplications,
+    adminUids,
+    adminEmails,
+  ]);
+
+  const analyticsGenreBreakdown = useMemo(() => {
+    const genreMap = new Map<string, { genre: string; anime: number; manga: number }>();
+
+    for (const a of catalog) {
+      for (const g of a.genres || []) {
+        const clean = g.trim();
+        if (!clean) continue;
+        const curr = genreMap.get(clean) || { genre: clean, anime: 0, manga: 0 };
+        curr.anime += 1;
+        genreMap.set(clean, curr);
+      }
+    }
+
+    for (const m of mangaCatalog) {
+      for (const g of m.genres || []) {
+        const clean = g.trim();
+        if (!clean) continue;
+        const curr = genreMap.get(clean) || { genre: clean, anime: 0, manga: 0 };
+        curr.manga += 1;
+        genreMap.set(clean, curr);
+      }
+    }
+
+    return Array.from(genreMap.values())
+      .sort((a, b) => b.anime + b.manga - (a.anime + a.manga))
+      .slice(0, 7);
+  }, [catalog, mangaCatalog]);
 
   if (loading || !firebaseUser || !isAdmin) {
     return null;
@@ -794,6 +954,11 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                 { id: 'manga', label: 'Manga & Chapters', icon: BookOpen },
                 { id: 'genres', label: 'Genres', icon: Layers },
                 { id: 'reviews', label: 'Reviews', icon: MessageSquare },
+                {
+                  id: 'students',
+                  label: `Student Verification (${studentRequests.filter((r) => r.status === 'pending').length})`,
+                  icon: Award,
+                },
                 { id: 'users', label: 'Users & Roles', icon: Users },
               ] as const
             ).map((item) => {
@@ -850,6 +1015,228 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
               {airingCount}
             </p>
           </div>
+        </section>
+
+        {/* Live Platform Analytics (Recharts backed strictly by Firestore subscriptions) */}
+        <section className="space-y-4">
+          <div className="flex items-center justify-between border-t border-white/[0.08] pt-5">
+            <div className="flex items-center gap-2">
+              <BarChart3 className="w-4 h-4 text-madder-400" />
+              <h2 className="text-sm font-semibold text-white tracking-tight">
+                Platform Analytics
+              </h2>
+              <span className="text-[11px] font-mono text-slate-400 tabular-nums">
+                ({usersList.length} accounts · {allReviews.length + allMangaReviews.length} reviews)
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowAnalytics((prev) => !prev)}
+              className="inline-flex items-center gap-1 p-0 bg-transparent border-0 text-xs font-medium text-slate-400 hover:text-white transition-colors cursor-pointer"
+            >
+              <span>{showAnalytics ? 'Hide Charts' : 'Show Charts'}</span>
+              {showAnalytics ? (
+                <ChevronUp className="w-3.5 h-3.5" />
+              ) : (
+                <ChevronDown className="w-3.5 h-3.5" />
+              )}
+            </button>
+          </div>
+
+          {showAnalytics && (
+            <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+              {/* Chart 1: 6-Week Account & Community Activity */}
+              <div className="rounded-xl bg-[#0B0C14] border border-white/[0.08] p-4 space-y-3 min-w-0">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-xs font-semibold text-white">Account & Review Activity</h3>
+                    <p className="text-[11px] text-slate-400">6-week Firestore timeline</p>
+                  </div>
+                  <div className="flex items-center gap-3 text-[10px] font-mono text-slate-300">
+                    <span className="inline-flex items-center gap-1">
+                      <span className="w-2 h-2 rounded-full bg-[#C4253B]" />
+                      Users
+                    </span>
+                    <span className="inline-flex items-center gap-1">
+                      <span className="w-2 h-2 rounded-full bg-[#38BDF8]" />
+                      Reviews
+                    </span>
+                  </div>
+                </div>
+                <div className="w-full min-w-0" style={{ height: 210 }}>
+                  <ResponsiveContainer width="100%" height={210}>
+                    <AreaChart
+                      data={analyticsActivityTimeline}
+                      margin={{ top: 6, right: 8, left: -24, bottom: 0 }}
+                    >
+                      <defs>
+                        <linearGradient id="ttUsersGrad" x1="0" y1="0" x2="0" y2="1">
+                          <stop offset="5%" stopColor="#C4253B" stopOpacity={0.35} />
+                          <stop offset="95%" stopColor="#C4253B" stopOpacity={0.02} />
+                        </linearGradient>
+                        <linearGradient id="ttReviewsGrad" x1="0" y1="0" x2="0" y2="1">
+                          <stop offset="5%" stopColor="#38BDF8" stopOpacity={0.28} />
+                          <stop offset="95%" stopColor="#38BDF8" stopOpacity={0.02} />
+                        </linearGradient>
+                      </defs>
+                      <CartesianGrid stroke="rgba(255,255,255,0.06)" vertical={false} />
+                      <XAxis
+                        dataKey="label"
+                        tick={{ fill: '#94a3b8', fontSize: 11 }}
+                        axisLine={{ stroke: 'rgba(255,255,255,0.08)' }}
+                        tickLine={false}
+                      />
+                      <YAxis
+                        allowDecimals={false}
+                        tick={{ fill: '#94a3b8', fontSize: 11 }}
+                        axisLine={false}
+                        tickLine={false}
+                      />
+                      <Tooltip
+                        contentStyle={{
+                          backgroundColor: '#0F101A',
+                          border: '1px solid rgba(255,255,255,0.12)',
+                          borderRadius: '8px',
+                          fontSize: '12px',
+                          color: '#f8fafc',
+                        }}
+                      />
+                      <Area
+                        type="monotone"
+                        dataKey="users"
+                        name="New Accounts"
+                        stroke="#C4253B"
+                        strokeWidth={2}
+                        fill="url(#ttUsersGrad)"
+                      />
+                      <Area
+                        type="monotone"
+                        dataKey="reviews"
+                        name="Reviews"
+                        stroke="#38BDF8"
+                        strokeWidth={2}
+                        fill="url(#ttReviewsGrad)"
+                      />
+                    </AreaChart>
+                  </ResponsiveContainer>
+                </div>
+              </div>
+
+              {/* Chart 2: Member Tier & Verification Breakdown */}
+              <div className="rounded-xl bg-[#0B0C14] border border-white/[0.08] p-4 space-y-3 min-w-0">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-xs font-semibold text-white">Member Tier & Access</h3>
+                    <p className="text-[11px] text-slate-400">Live user & verification roles</p>
+                  </div>
+                  <span className="text-[11px] font-mono text-emerald-400 tabular-nums">
+                    {verifiedStudentUids.size} verified
+                  </span>
+                </div>
+                <div className="w-full min-w-0" style={{ height: 210 }}>
+                  <ResponsiveContainer width="100%" height={210}>
+                    <BarChart
+                      data={analyticsMemberBreakdown}
+                      margin={{ top: 6, right: 8, left: -24, bottom: 0 }}
+                    >
+                      <CartesianGrid stroke="rgba(255,255,255,0.06)" vertical={false} />
+                      <XAxis
+                        dataKey="label"
+                        tick={{ fill: '#94a3b8', fontSize: 11 }}
+                        axisLine={{ stroke: 'rgba(255,255,255,0.08)' }}
+                        tickLine={false}
+                      />
+                      <YAxis
+                        allowDecimals={false}
+                        tick={{ fill: '#94a3b8', fontSize: 11 }}
+                        axisLine={false}
+                        tickLine={false}
+                      />
+                      <Tooltip
+                        cursor={{ fill: 'rgba(255,255,255,0.04)' }}
+                        contentStyle={{
+                          backgroundColor: '#0F101A',
+                          border: '1px solid rgba(255,255,255,0.12)',
+                          borderRadius: '8px',
+                          fontSize: '12px',
+                          color: '#f8fafc',
+                        }}
+                      />
+                      <Bar dataKey="count" name="Accounts" radius={[4, 4, 0, 0]}>
+                        {analyticsMemberBreakdown.map((entry) => (
+                          <Cell key={entry.label} fill={entry.color} />
+                        ))}
+                      </Bar>
+                    </BarChart>
+                  </ResponsiveContainer>
+                </div>
+              </div>
+
+              {/* Chart 3: Top Catalog Genres (Anime vs Manga) */}
+              <div className="rounded-xl bg-[#0B0C14] border border-white/[0.08] p-4 space-y-3 min-w-0">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-xs font-semibold text-white">Catalog Genre Coverage</h3>
+                    <p className="text-[11px] text-slate-400">Top genres by indexed titles</p>
+                  </div>
+                  <div className="flex items-center gap-3 text-[10px] font-mono text-slate-300">
+                    <span className="inline-flex items-center gap-1">
+                      <span className="w-2 h-2 rounded-full bg-[#C4253B]" />
+                      Anime
+                    </span>
+                    <span className="inline-flex items-center gap-1">
+                      <span className="w-2 h-2 rounded-full bg-[#F59E0B]" />
+                      Manga
+                    </span>
+                  </div>
+                </div>
+                <div className="w-full min-w-0" style={{ height: 210 }}>
+                  <ResponsiveContainer width="100%" height={210}>
+                    <BarChart
+                      data={analyticsGenreBreakdown}
+                      margin={{ top: 6, right: 8, left: -24, bottom: 0 }}
+                    >
+                      <CartesianGrid stroke="rgba(255,255,255,0.06)" vertical={false} />
+                      <XAxis
+                        dataKey="genre"
+                        tick={{ fill: '#94a3b8', fontSize: 10 }}
+                        axisLine={{ stroke: 'rgba(255,255,255,0.08)' }}
+                        tickLine={false}
+                        interval={0}
+                        tickFormatter={(val: string) =>
+                          val.length > 8 ? `${val.slice(0, 7)}…` : val
+                        }
+                      />
+                      <YAxis
+                        allowDecimals={false}
+                        tick={{ fill: '#94a3b8', fontSize: 11 }}
+                        axisLine={false}
+                        tickLine={false}
+                      />
+                      <Tooltip
+                        cursor={{ fill: 'rgba(255,255,255,0.04)' }}
+                        contentStyle={{
+                          backgroundColor: '#0F101A',
+                          border: '1px solid rgba(255,255,255,0.12)',
+                          borderRadius: '8px',
+                          fontSize: '12px',
+                          color: '#f8fafc',
+                        }}
+                      />
+                      <Bar dataKey="anime" name="Anime" stackId="a" fill="#C4253B" />
+                      <Bar
+                        dataKey="manga"
+                        name="Manga"
+                        stackId="a"
+                        fill="#F59E0B"
+                        radius={[4, 4, 0, 0]}
+                      />
+                    </BarChart>
+                  </ResponsiveContainer>
+                </div>
+              </div>
+            </div>
+          )}
         </section>
 
         {/* TAB 1: ANIME CATALOG & EPISODE / STREAM MANAGER */}
@@ -1399,7 +1786,7 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
 
                                 {ep.sources.sourceType === 'mp4' && (
                                   <div className="space-y-2">
-                                    <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                                    <div className="grid grid-cols-1 md:grid-cols-5 gap-3">
                                       <input
                                         type="text"
                                         placeholder="JP Sub 1080p MP4 URL"
@@ -1433,8 +1820,30 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                                         }
                                         className="px-0 py-1.5 rounded-none bg-transparent border-0 border-b border-white/15 text-xs text-slate-200 font-mono focus:outline-none focus:border-madder-500"
                                       />
+                                      <input
+                                        type="text"
+                                        placeholder="JP Sub 360p MP4 URL"
+                                        value={ep.sources.url360p || ''}
+                                        onChange={(e) =>
+                                          updateEp({
+                                            sources: { ...ep.sources, url360p: e.target.value },
+                                          })
+                                        }
+                                        className="px-0 py-1.5 rounded-none bg-transparent border-0 border-b border-white/15 text-xs text-slate-200 font-mono focus:outline-none focus:border-madder-500"
+                                      />
+                                      <input
+                                        type="text"
+                                        placeholder="JP Sub 240p MP4 URL"
+                                        value={ep.sources.url240p || ''}
+                                        onChange={(e) =>
+                                          updateEp({
+                                            sources: { ...ep.sources, url240p: e.target.value },
+                                          })
+                                        }
+                                        className="px-0 py-1.5 rounded-none bg-transparent border-0 border-b border-white/15 text-xs text-slate-200 font-mono focus:outline-none focus:border-madder-500"
+                                      />
                                     </div>
-                                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                                    <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
                                       <input
                                         type="text"
                                         placeholder="EN Dub 1080p MP4 URL (optional)"
@@ -1453,6 +1862,28 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                                         onChange={(e) =>
                                           updateEp({
                                             sources: { ...ep.sources, dubUrl720p: e.target.value },
+                                          })
+                                        }
+                                        className="px-0 py-1.5 rounded-none bg-transparent border-0 border-b border-white/15 text-xs text-slate-200 font-mono focus:outline-none focus:border-madder-500"
+                                      />
+                                      <input
+                                        type="text"
+                                        placeholder="EN Dub 360p MP4 URL (optional)"
+                                        value={ep.sources.dubUrl360p || ''}
+                                        onChange={(e) =>
+                                          updateEp({
+                                            sources: { ...ep.sources, dubUrl360p: e.target.value },
+                                          })
+                                        }
+                                        className="px-0 py-1.5 rounded-none bg-transparent border-0 border-b border-white/15 text-xs text-slate-200 font-mono focus:outline-none focus:border-madder-500"
+                                      />
+                                      <input
+                                        type="text"
+                                        placeholder="EN Dub 240p MP4 URL (optional)"
+                                        value={ep.sources.dubUrl240p || ''}
+                                        onChange={(e) =>
+                                          updateEp({
+                                            sources: { ...ep.sources, dubUrl240p: e.target.value },
                                           })
                                         }
                                         className="px-0 py-1.5 rounded-none bg-transparent border-0 border-b border-white/15 text-xs text-slate-200 font-mono focus:outline-none focus:border-madder-500"
@@ -2609,6 +3040,172 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
           </section>
         )}
 
+        {/* TAB: JAYSTARBLISS STUDIOS STUDENT VERIFICATION & PREMIUM APPLICATIONS */}
+        {tab === 'students' && (
+          <section className="space-y-10">
+            <div className="space-y-4">
+              <div>
+                <h2 className="font-display text-xl font-bold text-white flex items-center gap-2">
+                  <Award className="w-5 h-5 text-emerald-400" />
+                  <span>Jaystarbliss Studios Student Verification Requests</span>
+                </h2>
+                <p className="text-xs text-slate-400 mt-1">
+                  Approve verified students of Jaystarbliss Studios to grant them the Verified
+                  Student badge and unlimited daily anime episode viewing. You can also revoke a
+                  badge at any time.
+                </p>
+              </div>
+
+              {studentRequests.length === 0 ? (
+                <div className="rounded-xl border border-white/[0.08] bg-[#11131C] p-8 text-center">
+                  <p className="text-sm text-slate-400">
+                    No student verification requests submitted yet. You can also assign the Verified
+                    Student badge directly to any member from the &ldquo;Users &amp; Roles&rdquo;
+                    tab.
+                  </p>
+                </div>
+              ) : (
+                <div className="divide-y divide-white/[0.08]">
+                  {studentRequests.map((req) => {
+                    const isVerified = verifiedStudentUids.has(req.uid) || req.status === 'approved';
+                    return (
+                      <div
+                        key={req.uid}
+                        className="py-4 flex flex-col md:flex-row md:items-center justify-between gap-4"
+                      >
+                        <div className="space-y-1 min-w-0">
+                          <div className="flex flex-wrap items-center gap-3">
+                            <span className="text-sm font-bold text-white">{req.fullName}</span>
+                            <span className="text-xs text-slate-400">({req.email})</span>
+                            <span
+                              className={`text-[11px] font-bold uppercase ${
+                                isVerified
+                                  ? 'text-emerald-400'
+                                  : req.status === 'rejected'
+                                  ? 'text-rose-400'
+                                  : 'text-amber-400'
+                              }`}
+                            >
+                              {isVerified
+                                ? 'VERIFIED STUDENT (UNLIMITED)'
+                                : req.status.toUpperCase()}
+                            </span>
+                          </div>
+                          <p className="text-xs font-mono text-slate-300">
+                            Student ID / Cohort: <strong className="text-white">{req.studentIdOrCohort}</strong>
+                          </p>
+                          {req.verificationNote && (
+                            <p className="text-xs text-slate-400">Note: {req.verificationNote}</p>
+                          )}
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-4 shrink-0">
+                          {!isVerified && (
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                await reviewStudentVerificationByAdmin({
+                                  targetUid: req.uid,
+                                  targetEmail: req.email,
+                                  targetDisplayName: req.displayName,
+                                  fullName: req.fullName,
+                                  studentIdOrCohort: req.studentIdOrCohort,
+                                  verificationNote: req.verificationNote,
+                                  status: 'approved',
+                                  reviewedBy: firebaseUser.uid,
+                                  reviewNote: 'Verified Jaystarbliss Studios Student.',
+                                });
+                                notify(
+                                  'success',
+                                  `Approved ${req.fullName} as a Verified Jaystarbliss Studios Student.`
+                                );
+                              }}
+                              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-bold text-white hover:bg-emerald-500 cursor-pointer border-0"
+                            >
+                              <Check className="w-3.5 h-3.5" />
+                              <span>Approve &amp; Grant Badge</span>
+                            </button>
+                          )}
+
+                          {req.status !== 'rejected' && (
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                await reviewStudentVerificationByAdmin({
+                                  targetUid: req.uid,
+                                  targetEmail: req.email,
+                                  targetDisplayName: req.displayName,
+                                  fullName: req.fullName,
+                                  studentIdOrCohort: req.studentIdOrCohort,
+                                  verificationNote: req.verificationNote,
+                                  status: 'rejected',
+                                  reviewedBy: firebaseUser.uid,
+                                  reviewNote: 'Application not verified.',
+                                });
+                                notify(
+                                  'info',
+                                  isVerified
+                                    ? `Revoked Verified Student badge from ${req.fullName}.`
+                                    : `Rejected verification request for ${req.fullName}.`
+                                );
+                              }}
+                              className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3.5 py-2 text-xs font-bold text-rose-300 hover:bg-rose-500/20 cursor-pointer"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                              <span>{isVerified ? 'Revoke Student Badge' : 'Reject Request'}</span>
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            {/* Premium Membership Applications Ledger */}
+            <div className="space-y-4 border-t border-white/[0.08] pt-8">
+              <div>
+                <h2 className="font-display text-xl font-bold text-white flex items-center gap-2">
+                  <CreditCard className="w-5 h-5 text-amber-400" />
+                  <span>Premium Membership Applications ({premiumApplications.length})</span>
+                </h2>
+                <p className="text-xs text-slate-400 mt-1">
+                  Regional membership applications and Stripe checkout session logs (₦500 in Nigeria
+                  and local currencies globally).
+                </p>
+              </div>
+
+              {premiumApplications.length === 0 ? (
+                <p className="text-xs text-slate-500">No premium membership applications logged yet.</p>
+              ) : (
+                <div className="divide-y divide-white/[0.06]">
+                  {premiumApplications.map((app) => (
+                    <div
+                      key={app.id}
+                      className="py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                    >
+                      <div>
+                        <p className="text-sm font-semibold text-white">
+                          {app.displayName} <span className="text-xs text-slate-400">({app.email})</span>
+                        </p>
+                        <p className="text-xs font-mono text-slate-300 mt-0.5">
+                          Tier: {app.amountFormatted}/month · {app.currency} ({app.countryCode}) ·{' '}
+                          {new Date(app.createdAt).toLocaleString()}
+                        </p>
+                        {app.note && <p className="text-xs text-slate-400 mt-0.5">Note: {app.note}</p>}
+                      </div>
+                      <span className="text-xs font-mono font-bold text-amber-400">
+                        {app.paymentStatus.toUpperCase()}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </section>
+        )}
+
         {/* TAB 4: USERS & ADMIN ROLE MANAGEMENT */}
         {tab === 'users' && (
           <section className="space-y-6">
@@ -2733,6 +3330,7 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                   adminEmailSet.has(normalizeEmail(user.email));
                 const isSelf = user.uid === firebaseUser.uid;
                 const isSuspended = user.accountStatus === 'suspended';
+                const isVerifiedStudentUser = verifiedStudentUids.has(user.uid);
 
                 return (
                   <div
@@ -2753,6 +3351,12 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                               {isPrimary ? 'PRIMARY ADMIN' : 'ADMIN'}
                             </span>
                           )}
+                          {isVerifiedStudentUser && (
+                            <span className="inline-flex items-center gap-1 text-[10px] font-bold text-emerald-400">
+                              <Award className="w-3 h-3" />
+                              VERIFIED JAYSTARBLISS STUDENT
+                            </span>
+                          )}
                           <span
                             className={`text-[10px] font-semibold ${
                               isSuspended
@@ -2770,6 +3374,35 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                     </div>
 
                     <div className="flex flex-wrap items-center gap-4 shrink-0">
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await assignOrRevokeVerifiedStudentBadgeByAdmin({
+                            targetUid: user.uid,
+                            targetEmail: user.email,
+                            targetDisplayName: user.displayName,
+                            grant: !isVerifiedStudentUser,
+                            reviewedBy: firebaseUser.uid,
+                          });
+                          notify(
+                            'success',
+                            !isVerifiedStudentUser
+                              ? `Assigned Verified Jaystarbliss Studios Student badge to ${user.displayName}.`
+                              : `Revoked Verified Student badge from ${user.displayName}.`
+                          );
+                        }}
+                        className={`inline-flex items-center gap-1.5 p-0 bg-transparent border-0 text-xs font-medium cursor-pointer ${
+                          isVerifiedStudentUser
+                            ? 'text-rose-300 hover:text-rose-200'
+                            : 'text-emerald-400 hover:text-emerald-300'
+                        }`}
+                      >
+                        <Award className="w-3.5 h-3.5" />
+                        <span>
+                          {isVerifiedStudentUser ? 'Revoke Student Badge' : 'Grant Student Badge'}
+                        </span>
+                      </button>
+
                       {!isPrimary && (
                         <button
                           type="button"

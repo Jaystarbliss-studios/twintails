@@ -116,9 +116,19 @@ export function sanitizeRefererUrl(rawReferer: string | undefined): string {
   return '';
 }
 
-export function buildProxyPath(targetUrl: string, referer?: string): string {
-  const base = `/api/proxy?url=${encodeURIComponent(targetUrl)}`;
-  return referer ? `${base}&referer=${encodeURIComponent(referer)}` : base;
+export function buildProxyPath(
+  targetUrl: string,
+  referer?: string,
+  preferredAudio?: 'sub' | 'dub'
+): string {
+  let base = `/api/proxy?url=${encodeURIComponent(targetUrl)}`;
+  if (referer) {
+    base += `&referer=${encodeURIComponent(referer)}`;
+  }
+  if (preferredAudio === 'sub' || preferredAudio === 'dub') {
+    base += `&audio=${preferredAudio}`;
+  }
+  return base;
 }
 
 export function isM3u8Manifest(targetUrl: string, contentType: string, bodySample?: string): boolean {
@@ -157,19 +167,61 @@ export function inferContentType(targetUrl: string, upstreamContentType: string)
   return upstreamContentType || 'application/octet-stream';
 }
 
+function matchesAudioTrackPreference(line: string, preferredAudio: 'sub' | 'dub'): boolean {
+  if (preferredAudio === 'dub') {
+    return (
+      /LANGUAGE="(?:en|eng|en-[a-z]+)"/i.test(line) ||
+      /NAME="[^"]*(?:english|\beng\b|\bdub\b)[^"]*"/i.test(line) ||
+      /URI="[^"]*\/audio\/(?:en|eng)\//i.test(line)
+    );
+  }
+  return (
+    /LANGUAGE="(?:ja|jpn|jap)"/i.test(line) ||
+    /NAME="[^"]*(?:japanese|\bjpn\b|\bjap\b|original)[^"]*"/i.test(line) ||
+    /URI="[^"]*\/audio\/(?:ja|jpn)\//i.test(line)
+  );
+}
+
+function setAudioLineDefaultFlags(line: string, isDefault: boolean): string {
+  const flag = isDefault ? 'YES' : 'NO';
+  let updated = line;
+  if (/\bDEFAULT=(?:YES|NO)/i.test(updated)) {
+    updated = updated.replace(/\bDEFAULT=(?:YES|NO)/gi, `DEFAULT=${flag}`);
+  } else {
+    updated += `,DEFAULT=${flag}`;
+  }
+  if (/\bAUTOSELECT=(?:YES|NO)/i.test(updated)) {
+    updated = updated.replace(/\bAUTOSELECT=(?:YES|NO)/gi, `AUTOSELECT=${flag}`);
+  } else {
+    updated += `,AUTOSELECT=${flag}`;
+  }
+  return updated;
+}
+
 export function rewriteM3u8Manifest(
   manifestText: string,
   manifestBaseUrl: string,
-  referer?: string
+  referer?: string,
+  preferredAudio?: 'sub' | 'dub'
 ): string {
   const lines = manifestText.split(/\r?\n/);
+
+  // Check if this master manifest has a matching #EXT-X-MEDIA:TYPE=AUDIO track for preferredAudio
+  const hasMatchingAudioTrack =
+    preferredAudio &&
+    lines.some(
+      (l) =>
+        l.trim().startsWith('#EXT-X-MEDIA:') &&
+        l.includes('TYPE=AUDIO') &&
+        matchesAudioTrackPreference(l, preferredAudio)
+    );
 
   const toProxied = (rawUri: string): string => {
     const trimmed = rawUri.trim();
     if (!trimmed) return trimmed;
     try {
       const resolved = new URL(trimmed, manifestBaseUrl).toString();
-      return buildProxyPath(resolved, referer);
+      return buildProxyPath(resolved, referer, preferredAudio);
     } catch {
       return trimmed;
     }
@@ -182,8 +234,18 @@ export function rewriteM3u8Manifest(
 
       // Rewrite URI="..." inside tags such as #EXT-X-KEY, #EXT-X-MAP, #EXT-X-MEDIA, #EXT-X-I-FRAME-STREAM-INF
       if (trimmed.startsWith('#')) {
-        if (!trimmed.includes('URI=')) return line;
-        return line.replace(/URI="([^"]+)"/g, (_match, uriValue: string) => {
+        let processedLine = line;
+        if (
+          hasMatchingAudioTrack &&
+          preferredAudio &&
+          trimmed.startsWith('#EXT-X-MEDIA:') &&
+          trimmed.includes('TYPE=AUDIO')
+        ) {
+          const isTarget = matchesAudioTrackPreference(trimmed, preferredAudio);
+          processedLine = setAudioLineDefaultFlags(processedLine, isTarget);
+        }
+        if (!processedLine.includes('URI=')) return processedLine;
+        return processedLine.replace(/URI="([^"]+)"/g, (_match, uriValue: string) => {
           return `URI="${toProxied(uriValue)}"`;
         });
       }
@@ -261,6 +323,7 @@ export async function fetchAndProxyStream(params: {
   userAgent?: string;
   rangeHeader?: string;
   kind?: 'stream' | 'image';
+  preferredAudio?: 'sub' | 'dub';
 }): Promise<ProxyFetchResult> {
   const rawUrl = String(params.url || '').trim();
   if (!rawUrl) {
@@ -395,7 +458,12 @@ export async function fetchAndProxyStream(params: {
 
   if (urlIndicatesManifest) {
     const manifestText = await response.text();
-    const rewritten = rewriteM3u8Manifest(manifestText, finalUrl, referer || undefined);
+    const rewritten = rewriteM3u8Manifest(
+      manifestText,
+      finalUrl,
+      referer || undefined,
+      params.preferredAudio
+    );
     return {
       status: 200,
       headers: {
@@ -423,7 +491,12 @@ export async function fetchAndProxyStream(params: {
     const rawBytes = new Uint8Array(await response.arrayBuffer());
     if (startsWithExtM3uBytes(rawBytes)) {
       const textCandidate = new TextDecoder('utf-8').decode(rawBytes);
-      const rewritten = rewriteM3u8Manifest(textCandidate, finalUrl, referer || undefined);
+      const rewritten = rewriteM3u8Manifest(
+        textCandidate,
+        finalUrl,
+        referer || undefined,
+        params.preferredAudio
+      );
       return {
         status: 200,
         headers: {

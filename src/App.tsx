@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { LibraryProvider } from './context/LibraryContext';
 import { MangaProvider } from './context/MangaContext';
+import { NovelProvider } from './context/NovelContext';
 import { OfflineProvider } from './context/OfflineContext';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { Navbar } from './components/Navbar';
@@ -11,6 +12,8 @@ import { Footer } from './components/Footer';
 import { ToastContainer } from './components/ToastContainer';
 import { KeyboardShortcutsModal } from './components/KeyboardShortcutsModal';
 import { OfflineIndicator, PWAInstallGateModal } from './components/PWAInstallUI';
+import { WelcomeAllowanceModal } from './components/WelcomeAllowanceModal';
+import { SignInGateModal } from './components/SignInGateModal';
 import { useKeyboardShortcuts } from './hooks/useKeyboardShortcuts';
 import { HomePage } from './pages/HomePage';
 import { BrowsePage } from './pages/BrowsePage';
@@ -24,6 +27,10 @@ import { AdminDashboardPage } from './pages/AdminDashboardPage';
 import { MangaHomePage } from './pages/MangaHomePage';
 import { MangaDetailPage } from './pages/MangaDetailPage';
 import { MangaReaderPage } from './pages/MangaReaderPage';
+import { NovelHomePage } from './pages/NovelHomePage';
+import { NovelDetailPage } from './pages/NovelDetailPage';
+import { NovelReaderPage } from './pages/NovelReaderPage';
+import { PrivacyPolicyPage } from './pages/PrivacyPolicyPage';
 import { DownloadsPage } from './pages/DownloadsPage';
 import {
   computeHorizontalWheelScroll,
@@ -189,7 +196,7 @@ function AppShell() {
     onNavigate: navigate,
   });
 
-  const isReader = pathname.startsWith('/read/');
+  const isReader = pathname.startsWith('/read/') || pathname.startsWith('/read-novel/');
 
   const renderRoute = () => {
     if (pathname === '/' || pathname === '') {
@@ -197,6 +204,12 @@ function AppShell() {
     }
     if (pathname === '/manga') {
       return <MangaHomePage onNavigate={navigate} />;
+    }
+    if (pathname === '/novels') {
+      return <NovelHomePage onNavigate={navigate} />;
+    }
+    if (pathname === '/privacy') {
+      return <PrivacyPolicyPage onNavigate={navigate} />;
     }
     if (pathname === '/discover' || pathname === '/anime') {
       return <BrowsePage mode="discover" initialSearch={search} onNavigate={navigate} />;
@@ -251,11 +264,21 @@ function AppShell() {
       const slug = decodeURIComponent(pathname.replace('/manga/', '').split('/')[0] || '');
       return <MangaDetailPage slug={slug} onNavigate={navigate} />;
     }
+    if (pathname.startsWith('/novel/')) {
+      const slug = decodeURIComponent(pathname.replace('/novel/', '').split('/')[0] || '');
+      return <NovelDetailPage slug={slug} onNavigate={navigate} />;
+    }
     if (pathname.startsWith('/read/')) {
       const parts = pathname.replace('/read/', '').split('/');
       const mangaSlug = decodeURIComponent(parts[0] || '');
       const chapterId = decodeURIComponent(parts[1] || '');
       return <MangaReaderPage mangaSlug={mangaSlug} chapterId={chapterId} onNavigate={navigate} />;
+    }
+    if (pathname.startsWith('/read-novel/')) {
+      const parts = pathname.replace('/read-novel/', '').split('/');
+      const novelSlug = decodeURIComponent(parts[0] || '');
+      const chapterId = decodeURIComponent(parts[1] || '');
+      return <NovelReaderPage novelSlug={novelSlug} chapterId={chapterId} onNavigate={navigate} />;
     }
     if (pathname.startsWith('/watch/')) {
       const parts = pathname.replace('/watch/', '').split('/');
@@ -296,6 +319,8 @@ function AppShell() {
         open={shortcutsModalOpen}
         onClose={() => setShortcutsModalOpen(false)}
       />
+      <WelcomeAllowanceModal />
+      <SignInGateModal onNavigate={navigate} />
       <PWAInstallGateModal />
       <OfflineIndicator onNavigate={navigate} />
       <ToastContainer />
@@ -309,9 +334,11 @@ export default function App() {
       <AuthProvider>
         <LibraryProvider>
           <MangaProvider>
-            <OfflineProvider>
-              <AppShell />
-            </OfflineProvider>
+            <NovelProvider>
+              <OfflineProvider>
+                <AppShell />
+              </OfflineProvider>
+            </NovelProvider>
           </MangaProvider>
         </LibraryProvider>
       </AuthProvider>

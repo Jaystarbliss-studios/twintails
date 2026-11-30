@@ -82,6 +82,7 @@ export interface Manga {
   chapters: MangaChapter[];
   similarMangaIds: string[];
   linkedAnimeSlug?: string;
+  linkedNovelSlug?: string;
   isFeatured?: boolean;
   isTrending?: boolean;
   isNewRelease?: boolean;

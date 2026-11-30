@@ -4,6 +4,8 @@ import {
   deleteDoc,
   doc,
   getDoc,
+  getDocs,
+  limit,
   onSnapshot,
   query,
   serverTimestamp,
@@ -25,6 +27,8 @@ import type {
   Anime,
   AnimeReview,
   EpisodeStreamSources,
+  PremiumApplicationEntry,
+  StudentVerificationRequest,
   UserProfile,
   VideoQuality,
   WatchHistoryEntry,
@@ -42,11 +46,146 @@ function clampString(val: string, max: number): string {
   return val.trim().slice(0, max);
 }
 
+function isDocNotFoundError(err: unknown): boolean {
+  const code =
+    typeof err === 'object' && err !== null && 'code' in err
+      ? String((err as { code: unknown }).code).toLowerCase()
+      : '';
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  return code === 'not-found' || msg.includes('no document to update');
+}
+
+const CATALOG_CACHE_TTL_MS = 15 * 60 * 1000;
+const PROFILE_SESSION_TTL_MS = 10 * 60 * 1000;
+
+interface TimedMemoryCache<T> {
+  data: T;
+  expiresAt: number;
+}
+
+const memoryTimedCache = new Map<string, TimedMemoryCache<unknown>>();
+
+function readTimedCache<T>(storageKey: string, ttlMs = CATALOG_CACHE_TTL_MS): T | null {
+  const mem = memoryTimedCache.get(storageKey);
+  if (mem && Date.now() < mem.expiresAt) {
+    return mem.data as T;
+  }
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const raw = localStorage.getItem(storageKey);
+      if (raw) {
+        const parsed = JSON.parse(raw) as { savedAt?: number; data?: T };
+        if (typeof parsed.savedAt === 'number' && Date.now() - parsed.savedAt < ttlMs && parsed.data !== undefined) {
+          memoryTimedCache.set(storageKey, {
+            data: parsed.data,
+            expiresAt: parsed.savedAt + ttlMs,
+          });
+          return parsed.data;
+        }
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return null;
+}
+
+function writeTimedCache<T>(storageKey: string, data: T, ttlMs = CATALOG_CACHE_TTL_MS): void {
+  const now = Date.now();
+  memoryTimedCache.set(storageKey, { data, expiresAt: now + ttlMs });
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(storageKey, JSON.stringify({ savedAt: now, data }));
+    }
+  } catch {
+    // ignore storage quota errors; in-memory cache still works
+  }
+}
+
+function clearTimedCache(storageKey: string): void {
+  memoryTimedCache.delete(storageKey);
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.removeItem(storageKey);
+    }
+  } catch {
+    // ignore
+  }
+}
+
+const knownWatchlistDocs = new Set<string>();
+const knownWatchHistoryDocs = new Set<string>();
+const knownReviewDocs = new Set<string>();
+const knownVideoSourceDocs = new Set<string>();
+
 // ------------------------------------------------------------------
 // User Profile & Public Profile
 // ------------------------------------------------------------------
 
 const inFlightEnsureProfile = new Map<string, Promise<UserProfile>>();
+const resolvedProfileCache = new Map<string, TimedMemoryCache<UserProfile>>();
+
+function readSessionProfileCache(uid: string): UserProfile | null {
+  const mem = resolvedProfileCache.get(uid);
+  if (mem && Date.now() < mem.expiresAt) {
+    return mem.data;
+  }
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      const raw = sessionStorage.getItem(`twintails_v2_profile_${uid}`);
+      if (raw) {
+        const parsed = JSON.parse(raw) as { savedAt?: number; data?: UserProfile };
+        if (
+          typeof parsed.savedAt === 'number' &&
+          Date.now() - parsed.savedAt < PROFILE_SESSION_TTL_MS &&
+          parsed.data?.uid === uid
+        ) {
+          resolvedProfileCache.set(uid, {
+            data: parsed.data,
+            expiresAt: parsed.savedAt + PROFILE_SESSION_TTL_MS,
+          });
+          return parsed.data;
+        }
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+function writeSessionProfileCache(profile: UserProfile): void {
+  const now = Date.now();
+  resolvedProfileCache.set(profile.uid, {
+    data: profile,
+    expiresAt: now + PROFILE_SESSION_TTL_MS,
+  });
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      sessionStorage.setItem(
+        `twintails_v2_profile_${profile.uid}`,
+        JSON.stringify({ savedAt: now, data: profile })
+      );
+    }
+  } catch {
+    // ignore
+  }
+}
+
+export function clearUserProfileCache(uid?: string): void {
+  if (uid) {
+    resolvedProfileCache.delete(uid);
+    try {
+      if (typeof sessionStorage !== 'undefined') {
+        sessionStorage.removeItem(`twintails_v2_profile_${uid}`);
+      }
+    } catch {
+      // ignore
+    }
+  } else {
+    resolvedProfileCache.clear();
+  }
+}
 
 function mapUserProfileDoc(data: Record<string, unknown>, fallbackUid: string): UserProfile {
   return {
@@ -65,6 +204,11 @@ function mapUserProfileDoc(data: Record<string, unknown>, fallbackUid: string): 
 }
 
 export function ensureUserProfile(user: User, fallbackName?: string): Promise<UserProfile> {
+  const cached = readSessionProfileCache(user.uid);
+  if (cached) {
+    return Promise.resolve(cached);
+  }
+
   const existingPromise = inFlightEnsureProfile.get(user.uid);
   if (existingPromise) {
     return existingPromise;
@@ -85,7 +229,9 @@ export function ensureUserProfile(user: User, fallbackName?: string): Promise<Us
     try {
       const snap = await getDoc(userRef);
       if (snap.exists()) {
-        return mapUserProfileDoc(snap.data(), user.uid);
+        const mapped = mapUserProfileDoc(snap.data(), user.uid);
+        writeSessionProfileCache(mapped);
+        return mapped;
       }
 
       try {
@@ -105,27 +251,30 @@ export function ensureUserProfile(user: User, fallbackName?: string): Promise<Us
         // If another tab or concurrent listener created the profile milliseconds earlier, read it instead of failing
         const retrySnap = await getDoc(userRef).catch(() => null);
         if (retrySnap && retrySnap.exists()) {
-          return mapUserProfileDoc(retrySnap.data(), user.uid);
+          const mapped = mapUserProfileDoc(retrySnap.data(), user.uid);
+          writeSessionProfileCache(mapped);
+          return mapped;
         }
         throw writeError;
       }
 
       try {
-        const publicSnap = await getDoc(publicRef);
-        if (!publicSnap.exists()) {
-          await setDoc(publicRef, {
+        await setDoc(
+          publicRef,
+          {
             uid: user.uid,
             displayName,
             photoURL,
             updatedAt: serverTimestamp(),
-          });
-        }
+          },
+          { merge: false }
+        );
       } catch (publicError) {
         console.warn('Public profile sync deferred:', publicError);
       }
 
       const now = Date.now();
-      return {
+      const created: UserProfile = {
         uid: user.uid,
         displayName,
         email,
@@ -137,6 +286,8 @@ export function ensureUserProfile(user: User, fallbackName?: string): Promise<Us
         createdAt: now,
         updatedAt: now,
       };
+      writeSessionProfileCache(created);
+      return created;
     } catch (error) {
       if (isFirestoreOfflineError(error)) {
         const now = Date.now();
@@ -192,20 +343,49 @@ export async function updateUserProfileData(
 
   try {
     await updateDoc(userRef, payload);
+    const cached = readSessionProfileCache(uid);
+    if (cached) {
+      writeSessionProfileCache({
+        ...cached,
+        ...(typeof payload.displayName === 'string' ? { displayName: payload.displayName } : {}),
+        ...(typeof payload.photoURL === 'string' ? { photoURL: payload.photoURL } : {}),
+        ...(typeof payload.bio === 'string' ? { bio: payload.bio } : {}),
+        ...(payload.preferredQuality ? { preferredQuality: payload.preferredQuality as VideoQuality } : {}),
+        ...(typeof payload.autoPlayNext === 'boolean' ? { autoPlayNext: payload.autoPlayNext } : {}),
+        updatedAt: Date.now(),
+      });
+    }
     if (typeof updates.displayName === 'string' || typeof updates.photoURL === 'string') {
-      const snap = await getDoc(userRef);
-      if (snap.exists()) {
-        const d = snap.data();
+      const nextDisplayName =
+        typeof payload.displayName === 'string' ? payload.displayName : cached?.displayName;
+      const nextPhoto =
+        typeof payload.photoURL === 'string' ? payload.photoURL : cached?.photoURL || '';
+      if (nextDisplayName) {
         await setDoc(
           publicRef,
           {
             uid,
-            displayName: d.displayName,
-            photoURL: d.photoURL || '',
+            displayName: nextDisplayName,
+            photoURL: nextPhoto,
             updatedAt: serverTimestamp(),
           },
           { merge: true }
         );
+      } else {
+        const snap = await getDoc(userRef);
+        if (snap.exists()) {
+          const d = snap.data();
+          await setDoc(
+            publicRef,
+            {
+              uid,
+              displayName: d.displayName,
+              photoURL: d.photoURL || '',
+              updatedAt: serverTimestamp(),
+            },
+            { merge: true }
+          );
+        }
       }
     }
   } catch (error) {
@@ -222,11 +402,16 @@ export function subscribeWatchlist(
   onData: (entries: WatchlistEntry[]) => void,
   onError?: (err: unknown) => void
 ): Unsubscribe {
-  const q = query(collection(db, 'users', uid, 'watchlist'), where('userId', '==', uid));
+  const q = query(
+    collection(db, 'users', uid, 'watchlist'),
+    where('userId', '==', uid),
+    limit(250)
+  );
   return onSnapshot(
     q,
     (snap) => {
       const items: WatchlistEntry[] = snap.docs.map((d) => {
+        knownWatchlistDocs.add(`${uid}__${d.id}`);
         const data = d.data();
         return {
           userId: data.userId,
@@ -255,19 +440,31 @@ export async function upsertWatchlistEntry(
   customCollection?: string
 ): Promise<void> {
   const ref = doc(db, 'users', uid, 'watchlist', animeId);
+  const key = `${uid}__${animeId}`;
+  const cleanCollection =
+    typeof customCollection === 'string' ? clampString(customCollection, 60) : undefined;
+  const patch: Record<string, unknown> = {
+    status,
+    isFavorite,
+    updatedAt: serverTimestamp(),
+  };
+  if (cleanCollection !== undefined) {
+    patch.customCollection = cleanCollection;
+  }
+
   try {
-    const snap = await getDoc(ref);
-    const cleanCollection =
-      typeof customCollection === 'string' ? clampString(customCollection, 60) : undefined;
-    if (snap.exists()) {
-      const patch: Record<string, unknown> = {
-        status,
-        isFavorite,
-        updatedAt: serverTimestamp(),
-      };
-      if (cleanCollection !== undefined) {
-        patch.customCollection = cleanCollection;
+    if (knownWatchlistDocs.has(key)) {
+      try {
+        await updateDoc(ref, patch);
+        return;
+      } catch (err) {
+        if (!isDocNotFoundError(err)) throw err;
+        knownWatchlistDocs.delete(key);
       }
+    }
+
+    const snap = await getDoc(ref);
+    if (snap.exists()) {
       await updateDoc(ref, patch);
     } else {
       await setDoc(ref, {
@@ -280,6 +477,7 @@ export async function upsertWatchlistEntry(
         updatedAt: serverTimestamp(),
       });
     }
+    knownWatchlistDocs.add(key);
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `users/${uid}/watchlist/${animeId}`);
   }
@@ -289,6 +487,7 @@ export async function removeWatchlistEntry(uid: string, animeId: string): Promis
   const ref = doc(db, 'users', uid, 'watchlist', animeId);
   try {
     await deleteDoc(ref);
+    knownWatchlistDocs.delete(`${uid}__${animeId}`);
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, `users/${uid}/watchlist/${animeId}`);
   }
@@ -303,11 +502,16 @@ export function subscribeWatchHistory(
   onData: (entries: WatchHistoryEntry[]) => void,
   onError?: (err: unknown) => void
 ): Unsubscribe {
-  const q = query(collection(db, 'users', uid, 'watchHistory'), where('userId', '==', uid));
+  const q = query(
+    collection(db, 'users', uid, 'watchHistory'),
+    where('userId', '==', uid),
+    limit(250)
+  );
   return onSnapshot(
     q,
     (snap) => {
       const items: WatchHistoryEntry[] = snap.docs.map((d) => {
+        knownWatchHistoryDocs.add(`${uid}__${d.id}`);
         const data = d.data();
         return {
           userId: data.userId,
@@ -332,36 +536,45 @@ export function subscribeWatchHistory(
 
 export async function saveWatchProgress(entry: Omit<WatchHistoryEntry, 'lastWatchedAt'>): Promise<void> {
   const episodeKey = `${entry.animeId}__${entry.episodeId}`;
+  const docKey = `${entry.userId}__${episodeKey}`;
   const ref = doc(db, 'users', entry.userId, 'watchHistory', episodeKey);
   const safeTitle = clampString(entry.episodeTitle || 'Episode', 160);
   const safePos = Math.max(0, Math.min(86400, Math.round(entry.positionSeconds)));
   const safeDur = Math.max(0, Math.min(86400, Math.round(entry.durationSeconds)));
   const safeEpNum = Math.max(1, Math.min(2000, Math.round(entry.episodeNumber)));
 
+  const patch = {
+    episodeNumber: safeEpNum,
+    episodeTitle: safeTitle,
+    positionSeconds: safePos,
+    durationSeconds: safeDur,
+    completed: Boolean(entry.completed),
+    lastWatchedAt: serverTimestamp(),
+  };
+
   try {
+    if (knownWatchHistoryDocs.has(docKey)) {
+      try {
+        await updateDoc(ref, patch);
+        return;
+      } catch (err) {
+        if (!isDocNotFoundError(err)) throw err;
+        knownWatchHistoryDocs.delete(docKey);
+      }
+    }
+
     const snap = await getDoc(ref);
     if (snap.exists()) {
-      await updateDoc(ref, {
-        episodeNumber: safeEpNum,
-        episodeTitle: safeTitle,
-        positionSeconds: safePos,
-        durationSeconds: safeDur,
-        completed: Boolean(entry.completed),
-        lastWatchedAt: serverTimestamp(),
-      });
+      await updateDoc(ref, patch);
     } else {
       await setDoc(ref, {
         userId: entry.userId,
         animeId: entry.animeId,
         episodeId: entry.episodeId,
-        episodeNumber: safeEpNum,
-        episodeTitle: safeTitle,
-        positionSeconds: safePos,
-        durationSeconds: safeDur,
-        completed: Boolean(entry.completed),
-        lastWatchedAt: serverTimestamp(),
+        ...patch,
       });
     }
+    knownWatchHistoryDocs.add(docKey);
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `users/${entry.userId}/watchHistory/${episodeKey}`);
   }
@@ -487,30 +700,38 @@ export async function upsertAnimeReview(params: {
   const safeAuthor = clampString(params.authorName || 'Member', 60);
   const safePhoto = (params.authorPhoto || '').slice(0, 60000);
 
+  const patch = {
+    rating: safeRating,
+    title: safeTitle,
+    body: safeBody,
+    authorName: safeAuthor,
+    authorPhoto: safePhoto,
+    updatedAt: serverTimestamp(),
+  };
+
   try {
+    if (knownReviewDocs.has(reviewId)) {
+      try {
+        await updateDoc(ref, patch);
+        return;
+      } catch (err) {
+        if (!isDocNotFoundError(err)) throw err;
+        knownReviewDocs.delete(reviewId);
+      }
+    }
+
     const snap = await getDoc(ref);
     if (snap.exists()) {
-      await updateDoc(ref, {
-        rating: safeRating,
-        title: safeTitle,
-        body: safeBody,
-        authorName: safeAuthor,
-        authorPhoto: safePhoto,
-        updatedAt: serverTimestamp(),
-      });
+      await updateDoc(ref, patch);
     } else {
       await setDoc(ref, {
         animeId: params.animeId,
         userId: params.userId,
-        authorName: safeAuthor,
-        authorPhoto: safePhoto,
-        rating: safeRating,
-        title: safeTitle,
-        body: safeBody,
+        ...patch,
         createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
       });
     }
+    knownReviewDocs.add(reviewId);
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `reviews/${reviewId}`);
   }
@@ -521,6 +742,7 @@ export async function deleteAnimeReview(animeId: string, userId: string): Promis
   const ref = doc(db, 'reviews', reviewId);
   try {
     await deleteDoc(ref);
+    knownReviewDocs.delete(reviewId);
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, `reviews/${reviewId}`);
   }
@@ -530,6 +752,7 @@ export async function deleteReviewById(reviewId: string): Promise<void> {
   const ref = doc(db, 'reviews', reviewId);
   try {
     await deleteDoc(ref);
+    knownReviewDocs.delete(reviewId);
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, `reviews/${reviewId}`);
   }
@@ -539,6 +762,65 @@ export async function deleteReviewById(reviewId: string): Promise<void> {
 // Admin Authorized Video Sources
 // ------------------------------------------------------------------
 
+const VIDEO_SOURCES_CACHE_KEY = 'twintails_v2_video_sources_cache';
+const ANIME_CATALOG_CACHE_KEY = 'twintails_v2_anime_catalog_cache';
+const SITE_SETTINGS_CACHE_KEY = 'twintails_v2_site_genres_cache';
+
+let inFlightVideoSources: Promise<Record<string, EpisodeStreamSources>> | null = null;
+let inFlightAnimeCatalog: Promise<Anime[]> | null = null;
+let inFlightSiteSettings: Promise<string[] | null> | null = null;
+
+function mapVideoSourcesDocs(
+  docs: Array<{ id: string; data: () => Record<string, unknown> }>
+): Record<string, EpisodeStreamSources> {
+  const map: Record<string, EpisodeStreamSources> = {};
+  for (const d of docs) {
+    knownVideoSourceDocs.add(d.id);
+    const data = d.data();
+    map[d.id] = {
+      sourceType: data.sourceType as EpisodeStreamSources['sourceType'],
+      url1080p: String(data.url1080p || ''),
+      url720p: String(data.url720p || ''),
+      url480p: String(data.url480p || ''),
+      url360p: String(data.url360p || ''),
+      url240p: String(data.url240p || ''),
+      embedUrl: String(data.embedUrl || ''),
+      dubUrl1080p: String(data.dubUrl1080p || ''),
+      dubUrl720p: String(data.dubUrl720p || ''),
+      dubUrl480p: String(data.dubUrl480p || ''),
+      dubUrl360p: String(data.dubUrl360p || ''),
+      dubUrl240p: String(data.dubUrl240p || ''),
+      dubEmbedUrl: String(data.dubEmbedUrl || ''),
+      licenseNote: String(data.licenseNote || ''),
+    };
+  }
+  return map;
+}
+
+export function invalidateVideoSourcesCache(): void {
+  clearTimedCache(VIDEO_SOURCES_CACHE_KEY);
+}
+
+export async function fetchVideoSourcesCached(): Promise<Record<string, EpisodeStreamSources>> {
+  const cached = readTimedCache<Record<string, EpisodeStreamSources>>(VIDEO_SOURCES_CACHE_KEY);
+  if (cached) {
+    Object.keys(cached).forEach((id) => knownVideoSourceDocs.add(id));
+    return cached;
+  }
+  if (inFlightVideoSources) return inFlightVideoSources;
+
+  inFlightVideoSources = getDocs(collection(db, 'videoSources'))
+    .then((snap) => {
+      const map = mapVideoSourcesDocs(snap.docs);
+      writeTimedCache(VIDEO_SOURCES_CACHE_KEY, map);
+      return map;
+    })
+    .finally(() => {
+      inFlightVideoSources = null;
+    });
+  return inFlightVideoSources;
+}
+
 export function subscribeVideoSources(
   onData: (sourcesMap: Record<string, EpisodeStreamSources>) => void,
   onError?: (err: unknown) => void
@@ -546,22 +828,8 @@ export function subscribeVideoSources(
   return onSnapshot(
     collection(db, 'videoSources'),
     (snap) => {
-      const map: Record<string, EpisodeStreamSources> = {};
-      for (const d of snap.docs) {
-        const data = d.data();
-        map[d.id] = {
-          sourceType: data.sourceType,
-          url1080p: data.url1080p || '',
-          url720p: data.url720p || '',
-          url480p: data.url480p || '',
-          embedUrl: data.embedUrl || '',
-          dubUrl1080p: data.dubUrl1080p || '',
-          dubUrl720p: data.dubUrl720p || '',
-          dubUrl480p: data.dubUrl480p || '',
-          dubEmbedUrl: data.dubEmbedUrl || '',
-          licenseNote: data.licenseNote || '',
-        };
-      }
+      const map = mapVideoSourcesDocs(snap.docs);
+      writeTimedCache(VIDEO_SOURCES_CACHE_KEY, map);
       onData(map);
     },
     (error) => {
@@ -580,21 +848,37 @@ export async function saveAuthorizedVideoSource(params: {
   const sourceId = `${params.animeId}__${params.episodeId}`;
   const ref = doc(db, 'videoSources', sourceId);
   try {
-    const snap = await getDoc(ref);
     const payload = {
       sourceType: params.source.sourceType,
       url1080p: clampString(params.source.url1080p, 500),
       url720p: clampString(params.source.url720p, 500),
       url480p: clampString(params.source.url480p, 500),
+      url360p: clampString(params.source.url360p || '', 500),
+      url240p: clampString(params.source.url240p || '', 500),
       embedUrl: clampString(params.source.embedUrl, 500),
       dubUrl1080p: clampString(params.source.dubUrl1080p || '', 500),
       dubUrl720p: clampString(params.source.dubUrl720p || '', 500),
       dubUrl480p: clampString(params.source.dubUrl480p || '', 500),
+      dubUrl360p: clampString(params.source.dubUrl360p || '', 500),
+      dubUrl240p: clampString(params.source.dubUrl240p || '', 500),
       dubEmbedUrl: clampString(params.source.dubEmbedUrl || '', 500),
       licenseNote: clampString(params.source.licenseNote, 240),
       updatedBy: params.updatedBy,
       updatedAt: serverTimestamp(),
     };
+
+    if (knownVideoSourceDocs.has(sourceId)) {
+      try {
+        await updateDoc(ref, payload);
+        invalidateVideoSourcesCache();
+        return;
+      } catch (err) {
+        if (!isDocNotFoundError(err)) throw err;
+        knownVideoSourceDocs.delete(sourceId);
+      }
+    }
+
+    const snap = await getDoc(ref);
     if (snap.exists()) {
       await updateDoc(ref, payload);
     } else {
@@ -604,6 +888,8 @@ export async function saveAuthorizedVideoSource(params: {
         ...payload,
       });
     }
+    knownVideoSourceDocs.add(sourceId);
+    invalidateVideoSourcesCache();
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `videoSources/${sourceId}`);
   }
@@ -613,6 +899,80 @@ export async function saveAuthorizedVideoSource(params: {
 // Admin Live Anime Catalog & Genre Settings
 // ------------------------------------------------------------------
 
+function mapAnimeCatalogDocs(
+  docs: Array<{ id: string; data: () => Record<string, unknown> }>
+): Anime[] {
+  return docs.map((d) => {
+    const data = d.data();
+    return {
+      id: String(data.id || d.id),
+      slug: String(data.slug || d.id),
+      title: String(data.title || 'Untitled Anime'),
+      alternativeTitle: String(data.alternativeTitle || ''),
+      synopsis: String(data.synopsis || ''),
+      genres: Array.isArray(data.genres) ? data.genres.map(String) : ['Action'],
+      releaseYear: Number(data.releaseYear) || 2026,
+      studio: String(data.studio || 'TwinTails Studio'),
+      director: String(data.director || ''),
+      communityRating: Number(data.communityRating) || 8.5,
+      ratingCount: Number(data.ratingCount) || 100,
+      popularityScore: Number(data.popularityScore) || 80,
+      totalSeasons: Number(data.totalSeasons) || 1,
+      episodeCount: Number(data.episodeCount) || 0,
+      type: (data.type as Anime['type']) || 'TV Series',
+      airingStatus: (data.airingStatus as Anime['airingStatus']) || 'Currently Airing',
+      contentRating: String(data.contentRating || 'TV-14'),
+      posterImage: String(data.posterImage || ''),
+      coverImage: String(data.coverImage || ''),
+      anilistId: typeof data.anilistId === 'number' ? data.anilistId : undefined,
+      linkedMangaSlug:
+        typeof data.linkedMangaSlug === 'string' && data.linkedMangaSlug
+          ? data.linkedMangaSlug
+          : undefined,
+      linkedNovelSlug:
+        typeof data.linkedNovelSlug === 'string' && data.linkedNovelSlug
+          ? data.linkedNovelSlug
+          : undefined,
+      broadcastDay: (data.broadcastDay || undefined) as Anime['broadcastDay'],
+      broadcastTime: String(data.broadcastTime || ''),
+      collections: Array.isArray(data.collections)
+        ? (data.collections as Anime['collections'])
+        : [],
+      seasons: Array.isArray(data.seasons) ? (data.seasons as Anime['seasons']) : [],
+      similarIds: Array.isArray(data.similarIds) ? data.similarIds.map(String) : [],
+      hasSub: data.hasSub !== false,
+      hasDub: Boolean(data.hasDub),
+      isFeatured: Boolean(data.isFeatured),
+      isNewRelease: Boolean(data.isNewRelease),
+      isTrending: Boolean(data.isTrending),
+      isHD: data.isHD !== false,
+      watchCount: Number(data.watchCount) || 0,
+      deleted: Boolean(data.deleted),
+    };
+  });
+}
+
+export function invalidateAnimeCatalogCache(): void {
+  clearTimedCache(ANIME_CATALOG_CACHE_KEY);
+}
+
+export async function fetchAnimeCatalogOverridesCached(): Promise<Anime[]> {
+  const cached = readTimedCache<Anime[]>(ANIME_CATALOG_CACHE_KEY);
+  if (cached) return cached;
+  if (inFlightAnimeCatalog) return inFlightAnimeCatalog;
+
+  inFlightAnimeCatalog = getDocs(collection(db, 'animeCatalog'))
+    .then((snap) => {
+      const items = mapAnimeCatalogDocs(snap.docs);
+      writeTimedCache(ANIME_CATALOG_CACHE_KEY, items);
+      return items;
+    })
+    .finally(() => {
+      inFlightAnimeCatalog = null;
+    });
+  return inFlightAnimeCatalog;
+}
+
 export function subscribeAnimeCatalogOverrides(
   onData: (items: Anime[]) => void,
   onError?: (err: unknown) => void
@@ -620,47 +980,8 @@ export function subscribeAnimeCatalogOverrides(
   return onSnapshot(
     collection(db, 'animeCatalog'),
     (snap) => {
-      const items: Anime[] = snap.docs.map((d) => {
-        const data = d.data();
-        return {
-          id: String(data.id || d.id),
-          slug: String(data.slug || d.id),
-          title: String(data.title || 'Untitled Anime'),
-          alternativeTitle: String(data.alternativeTitle || ''),
-          synopsis: String(data.synopsis || ''),
-          genres: Array.isArray(data.genres) ? data.genres.map(String) : ['Action'],
-          releaseYear: Number(data.releaseYear) || 2026,
-          studio: String(data.studio || 'TwinTails Studio'),
-          director: String(data.director || ''),
-          communityRating: Number(data.communityRating) || 8.5,
-          ratingCount: Number(data.ratingCount) || 100,
-          popularityScore: Number(data.popularityScore) || 80,
-          totalSeasons: Number(data.totalSeasons) || 1,
-          episodeCount: Number(data.episodeCount) || 0,
-          type: (data.type as Anime['type']) || 'TV Series',
-          airingStatus: (data.airingStatus as Anime['airingStatus']) || 'Currently Airing',
-          contentRating: String(data.contentRating || 'TV-14'),
-          posterImage: String(data.posterImage || ''),
-          coverImage: String(data.coverImage || ''),
-          anilistId: typeof data.anilistId === 'number' ? data.anilistId : undefined,
-          linkedMangaSlug: typeof data.linkedMangaSlug === 'string' && data.linkedMangaSlug ? data.linkedMangaSlug : undefined,
-          broadcastDay: (data.broadcastDay || undefined) as Anime['broadcastDay'],
-          broadcastTime: String(data.broadcastTime || ''),
-          collections: Array.isArray(data.collections)
-            ? (data.collections as Anime['collections'])
-            : [],
-          seasons: Array.isArray(data.seasons) ? (data.seasons as Anime['seasons']) : [],
-          similarIds: Array.isArray(data.similarIds) ? data.similarIds.map(String) : [],
-          hasSub: data.hasSub !== false,
-          hasDub: Boolean(data.hasDub),
-          isFeatured: Boolean(data.isFeatured),
-          isNewRelease: Boolean(data.isNewRelease),
-          isTrending: Boolean(data.isTrending),
-          isHD: data.isHD !== false,
-          watchCount: Number(data.watchCount) || 0,
-          deleted: Boolean(data.deleted),
-        };
-      });
+      const items = mapAnimeCatalogDocs(snap.docs);
+      writeTimedCache(ANIME_CATALOG_CACHE_KEY, items);
       onData(items);
     },
     (error) => {
@@ -727,12 +1048,42 @@ export async function saveAnimeCatalogItem(anime: Anime, updatedBy: string): Pro
   if (typeof anime.linkedMangaSlug === 'string' && anime.linkedMangaSlug.trim()) {
     payload.linkedMangaSlug = clampString(anime.linkedMangaSlug, 128);
   }
+  if (typeof anime.linkedNovelSlug === 'string' && anime.linkedNovelSlug.trim()) {
+    payload.linkedNovelSlug = clampString(anime.linkedNovelSlug, 128);
+  }
 
   try {
     await setDoc(ref, payload);
+    invalidateAnimeCatalogCache();
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `animeCatalog/${safeId}`);
   }
+}
+
+export function invalidateSiteSettingsCache(): void {
+  clearTimedCache(SITE_SETTINGS_CACHE_KEY);
+}
+
+export async function fetchSiteCatalogSettingsCached(): Promise<string[] | null> {
+  const cached = readTimedCache<{ genres: string[] | null }>(SITE_SETTINGS_CACHE_KEY);
+  if (cached) return cached.genres;
+  if (inFlightSiteSettings) return inFlightSiteSettings;
+
+  const ref = doc(db, 'siteSettings', 'catalog');
+  inFlightSiteSettings = getDoc(ref)
+    .then((snap) => {
+      const genres = snap.exists()
+        ? Array.isArray(snap.data().genres)
+          ? snap.data().genres.map(String)
+          : null
+        : null;
+      writeTimedCache(SITE_SETTINGS_CACHE_KEY, { genres });
+      return genres;
+    })
+    .finally(() => {
+      inFlightSiteSettings = null;
+    });
+  return inFlightSiteSettings;
 }
 
 export function subscribeSiteCatalogSettings(
@@ -744,11 +1095,14 @@ export function subscribeSiteCatalogSettings(
     ref,
     (snap) => {
       if (!snap.exists()) {
+        writeTimedCache(SITE_SETTINGS_CACHE_KEY, { genres: null });
         onData(null);
         return;
       }
       const data = snap.data();
-      onData(Array.isArray(data.genres) ? data.genres.map(String) : null);
+      const genres = Array.isArray(data.genres) ? data.genres.map(String) : null;
+      writeTimedCache(SITE_SETTINGS_CACHE_KEY, { genres });
+      onData(genres);
     },
     (error) => {
       if (onError) onError(error);
@@ -775,6 +1129,7 @@ export async function saveSiteGenres(genres: string[], updatedBy: string): Promi
       updatedBy,
       updatedAt: serverTimestamp(),
     });
+    invalidateSiteSettingsCache();
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, 'siteSettings/catalog');
   }
@@ -1191,3 +1546,375 @@ export async function postWatchPartyMessageToFirestore(params: {
     handleFirestoreError(error, OperationType.CREATE, `watchParties/${safeCode}/messages/${safeId}`);
   }
 }
+
+// ------------------------------------------------------------------
+// Jaystarbliss Studios Student Verification & Unlimited Access
+// ------------------------------------------------------------------
+
+export async function submitStudentVerificationRequest(params: {
+  uid: string;
+  email: string;
+  displayName: string;
+  fullName: string;
+  studentIdOrCohort: string;
+  verificationNote: string;
+}): Promise<void> {
+  const ref = doc(db, 'studentVerifications', params.uid);
+  const safeEmail = clampString(params.email || `${params.uid}@twintails.local`, 160);
+  const safeDisplayName = clampString(params.displayName || 'TwinTails Member', 60);
+  const safeFullName = clampString(params.fullName, 100);
+  const safeStudentId = clampString(params.studentIdOrCohort, 100);
+  const safeNote = clampString(params.verificationNote, 600);
+
+  if (safeFullName.length < 2) {
+    throw new Error('Please enter your full name.');
+  }
+  if (safeStudentId.length < 2) {
+    throw new Error('Please enter your Jaystarbliss Studios student ID, cohort, or registered email.');
+  }
+
+  try {
+    await setDoc(ref, {
+      uid: params.uid,
+      email: safeEmail,
+      displayName: safeDisplayName,
+      fullName: safeFullName,
+      studentIdOrCohort: safeStudentId,
+      verificationNote: safeNote,
+      status: 'pending',
+      reviewedBy: '',
+      reviewNote: '',
+      submittedAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('twintails:student-verification-updated'));
+    }
+  } catch (error) {
+    if (isFirestoreOfflineError(error)) return;
+    handleFirestoreError(error, OperationType.WRITE, `studentVerifications/${params.uid}`);
+  }
+}
+
+export function subscribeAllStudentVerifications(
+  onData: (items: StudentVerificationRequest[]) => void,
+  onError?: (err: unknown) => void
+): Unsubscribe {
+  return onSnapshot(
+    collection(db, 'studentVerifications'),
+    (snap) => {
+      const list: StudentVerificationRequest[] = snap.docs
+        .map((d) => {
+          const data = d.data();
+          return {
+            uid: String(data.uid || d.id),
+            email: String(data.email || ''),
+            displayName: String(data.displayName || 'Member'),
+            fullName: String(data.fullName || ''),
+            studentIdOrCohort: String(data.studentIdOrCohort || ''),
+            verificationNote: String(data.verificationNote || ''),
+            status: (data.status as StudentVerificationRequest['status']) || 'pending',
+            reviewedBy: typeof data.reviewedBy === 'string' ? data.reviewedBy : '',
+            reviewNote: typeof data.reviewNote === 'string' ? data.reviewNote : '',
+            submittedAt: toMillis(data.submittedAt),
+            updatedAt: toMillis(data.updatedAt),
+          };
+        })
+        .sort((a, b) => b.updatedAt - a.updatedAt);
+      onData(list);
+    },
+    (error) => {
+      if (onError) onError(error);
+      else handleFirestoreError(error, OperationType.LIST, 'studentVerifications');
+    }
+  );
+}
+
+export function subscribeVerifiedStudentsRegistry(
+  onData: (verifiedUids: Set<string>) => void,
+  onError?: (err: unknown) => void
+): Unsubscribe {
+  return onSnapshot(
+    collection(db, 'verifiedStudents'),
+    (snap) => {
+      const uids = new Set<string>(snap.docs.map((d) => d.id));
+      onData(uids);
+    },
+    (error) => {
+      if (onError) onError(error);
+      else handleFirestoreError(error, OperationType.LIST, 'verifiedStudents');
+    }
+  );
+}
+
+export async function reviewStudentVerificationByAdmin(params: {
+  targetUid: string;
+  targetEmail: string;
+  targetDisplayName: string;
+  fullName: string;
+  studentIdOrCohort: string;
+  verificationNote: string;
+  status: 'approved' | 'rejected';
+  reviewedBy: string;
+  reviewNote?: string;
+}): Promise<void> {
+  const reqRef = doc(db, 'studentVerifications', params.targetUid);
+  const badgeRef = doc(db, 'verifiedStudents', params.targetUid);
+  try {
+    await setDoc(reqRef, {
+      uid: params.targetUid,
+      email: clampString(params.targetEmail || `${params.targetUid}@twintails.local`, 160),
+      displayName: clampString(params.targetDisplayName || 'Member', 60),
+      fullName: clampString(params.fullName || params.targetDisplayName || 'Student', 100),
+      studentIdOrCohort: clampString(params.studentIdOrCohort || 'Jaystarbliss Cohort', 100),
+      verificationNote: clampString(params.verificationNote || '', 600),
+      status: params.status,
+      reviewedBy: clampString(params.reviewedBy, 128),
+      reviewNote: clampString(params.reviewNote || '', 300),
+      submittedAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+
+    if (params.status === 'approved') {
+      await setDoc(badgeRef, {
+        uid: params.targetUid,
+        email: clampString(params.targetEmail || `${params.targetUid}@twintails.local`, 160),
+        displayName: clampString(params.targetDisplayName || 'Member', 60),
+        studentIdOrCohort: clampString(params.studentIdOrCohort || 'Jaystarbliss Cohort', 100),
+        grantedBy: clampString(params.reviewedBy, 128),
+        grantedAt: serverTimestamp(),
+      });
+    } else {
+      await deleteDoc(badgeRef).catch(() => {});
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `studentVerifications/${params.targetUid}`);
+  }
+}
+
+export async function assignOrRevokeVerifiedStudentBadgeByAdmin(params: {
+  targetUid: string;
+  targetEmail: string;
+  targetDisplayName: string;
+  grant: boolean;
+  reviewedBy: string;
+}): Promise<void> {
+  const badgeRef = doc(db, 'verifiedStudents', params.targetUid);
+  const reqRef = doc(db, 'studentVerifications', params.targetUid);
+  try {
+    if (params.grant) {
+      await setDoc(badgeRef, {
+        uid: params.targetUid,
+        email: clampString(params.targetEmail || `${params.targetUid}@twintails.local`, 160),
+        displayName: clampString(params.targetDisplayName || 'Member', 60),
+        studentIdOrCohort: 'Jaystarbliss Studios Verified',
+        grantedBy: clampString(params.reviewedBy, 128),
+        grantedAt: serverTimestamp(),
+      });
+      await setDoc(reqRef, {
+        uid: params.targetUid,
+        email: clampString(params.targetEmail || `${params.targetUid}@twintails.local`, 160),
+        displayName: clampString(params.targetDisplayName || 'Member', 60),
+        fullName: clampString(params.targetDisplayName || 'Student', 100),
+        studentIdOrCohort: 'Jaystarbliss Studios Verified',
+        verificationNote: 'Assigned directly by TwinTails Administrator.',
+        status: 'approved',
+        reviewedBy: clampString(params.reviewedBy, 128),
+        reviewNote: 'Verified Jaystarbliss Studios Student badge granted.',
+        submittedAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await deleteDoc(badgeRef);
+      const existingReq = await getDoc(reqRef);
+      if (existingReq.exists()) {
+        await updateDoc(reqRef, {
+          status: 'rejected',
+          reviewedBy: clampString(params.reviewedBy, 128),
+          reviewNote: 'Student verification badge revoked by administrator.',
+          updatedAt: serverTimestamp(),
+        });
+      }
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `verifiedStudents/${params.targetUid}`);
+  }
+}
+
+// ------------------------------------------------------------------
+// Daily Free Episode Allowance (Users Subcollection)
+// ------------------------------------------------------------------
+
+export function subscribeUserDailyAllowance(
+  userId: string,
+  dayKey: string,
+  onData: (startedEpisodeKeys: string[]) => void,
+  onError?: (err: unknown) => void
+): Unsubscribe {
+  const safeDayKey = clampString(dayKey, 16);
+  const ref = doc(db, 'users', userId, 'dailyAllowance', safeDayKey);
+  return onSnapshot(
+    ref,
+    (snap) => {
+      if (!snap.exists()) {
+        onData([]);
+        return;
+      }
+      const data = snap.data();
+      const raw = Array.isArray(data.startedEpisodeKeys)
+        ? data.startedEpisodeKeys.map((k: unknown) => String(k || '').trim()).filter(Boolean)
+        : [];
+      onData(Array.from(new Set(raw)));
+    },
+    (error) => {
+      if (onError) onError(error);
+    }
+  );
+}
+
+export async function recordUserDailyAllowanceEpisode(
+  userId: string,
+  dayKey: string,
+  startedEpisodeKeys: string[]
+): Promise<void> {
+  const safeDayKey = clampString(dayKey, 16);
+  const ref = doc(db, 'users', userId, 'dailyAllowance', safeDayKey);
+  const cleanKeys = Array.from(
+    new Set(startedEpisodeKeys.map((k) => clampString(k, 160)).filter(Boolean))
+  ).slice(0, 50);
+
+  try {
+    await setDoc(ref, {
+      userId,
+      dayKey: safeDayKey,
+      startedEpisodeKeys: cleanKeys,
+      usedCount: cleanKeys.length,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    if (isFirestoreOfflineError(error)) return;
+    handleFirestoreError(error, OperationType.WRITE, `users/${userId}/dailyAllowance/${safeDayKey}`);
+  }
+}
+
+// ------------------------------------------------------------------
+// Premium Membership Applications
+// ------------------------------------------------------------------
+
+export async function submitPremiumApplicationToFirestore(params: {
+  id: string;
+  uid: string;
+  email: string;
+  displayName: string;
+  countryCode: string;
+  currency: string;
+  amountFormatted: string;
+  amountMinor: number;
+  paymentProvider: 'stripe';
+  paymentStatus: 'application_submitted' | 'checkout_pending';
+  stripeSessionId?: string;
+  note?: string;
+}): Promise<void> {
+  const safeId = params.id.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128) || `prem-${Date.now()}`;
+  const ref = doc(db, 'premiumApplications', safeId);
+  try {
+    await setDoc(ref, {
+      id: safeId,
+      uid: params.uid,
+      email: clampString(params.email || `${params.uid}@twintails.local`, 160),
+      displayName: clampString(params.displayName || 'TwinTails Member', 60),
+      countryCode: clampString(params.countryCode || 'NG', 8),
+      currency: clampString(params.currency || 'NGN', 8),
+      amountFormatted: clampString(params.amountFormatted || '₦500', 32),
+      amountMinor: Math.max(0, Math.round(params.amountMinor || 50000)),
+      paymentProvider: 'stripe',
+      paymentStatus: params.paymentStatus,
+      stripeSessionId: clampString(params.stripeSessionId || '', 160),
+      note: clampString(params.note || '', 400),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    if (isFirestoreOfflineError(error)) return;
+    handleFirestoreError(error, OperationType.CREATE, `premiumApplications/${safeId}`);
+  }
+}
+
+export function subscribeMyPremiumApplications(
+  uid: string,
+  onData: (items: PremiumApplicationEntry[]) => void,
+  onError?: (err: unknown) => void
+): Unsubscribe {
+  const q = query(collection(db, 'premiumApplications'), where('uid', '==', uid));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list: PremiumApplicationEntry[] = snap.docs
+        .map((d) => {
+          const data = d.data();
+          return {
+            id: String(data.id || d.id),
+            uid: String(data.uid || uid),
+            email: String(data.email || ''),
+            displayName: String(data.displayName || 'Member'),
+            countryCode: String(data.countryCode || 'NG'),
+            currency: String(data.currency || 'NGN'),
+            amountFormatted: String(data.amountFormatted || '₦500'),
+            amountMinor: Number(data.amountMinor) || 50000,
+            paymentProvider: 'stripe' as const,
+            paymentStatus:
+              (data.paymentStatus as PremiumApplicationEntry['paymentStatus']) ||
+              'application_submitted',
+            stripeSessionId: typeof data.stripeSessionId === 'string' ? data.stripeSessionId : '',
+            note: typeof data.note === 'string' ? data.note : '',
+            createdAt: toMillis(data.createdAt),
+            updatedAt: toMillis(data.updatedAt),
+          };
+        })
+        .sort((a, b) => b.updatedAt - a.updatedAt);
+      onData(list);
+    },
+    (error) => {
+      if (onError) onError(error);
+    }
+  );
+}
+
+export function subscribeAllPremiumApplications(
+  onData: (items: PremiumApplicationEntry[]) => void,
+  onError?: (err: unknown) => void
+): Unsubscribe {
+  return onSnapshot(
+    collection(db, 'premiumApplications'),
+    (snap) => {
+      const list: PremiumApplicationEntry[] = snap.docs
+        .map((d) => {
+          const data = d.data();
+          return {
+            id: String(data.id || d.id),
+            uid: String(data.uid || ''),
+            email: String(data.email || ''),
+            displayName: String(data.displayName || 'Member'),
+            countryCode: String(data.countryCode || 'NG'),
+            currency: String(data.currency || 'NGN'),
+            amountFormatted: String(data.amountFormatted || '₦500'),
+            amountMinor: Number(data.amountMinor) || 50000,
+            paymentProvider: 'stripe' as const,
+            paymentStatus:
+              (data.paymentStatus as PremiumApplicationEntry['paymentStatus']) ||
+              'application_submitted',
+            stripeSessionId: typeof data.stripeSessionId === 'string' ? data.stripeSessionId : '',
+            note: typeof data.note === 'string' ? data.note : '',
+            createdAt: toMillis(data.createdAt),
+            updatedAt: toMillis(data.updatedAt),
+          };
+        })
+        .sort((a, b) => b.updatedAt - a.updatedAt);
+      onData(list);
+    },
+    (error) => {
+      if (onError) onError(error);
+    }
+  );
+}
+
