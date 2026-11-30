@@ -39,8 +39,15 @@ export async function fetchHtmlFromAllowedHost(
   let currentUrl = (await assertAllowedNovelUrl(rawUrl, allowedHosts)).toString();
   const headers: Record<string, string> = {
     'User-Agent': NOVEL_SCRAPER_USER_AGENT,
-    Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+    Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
     'Accept-Language': 'en-US,en;q=0.9',
+    'Sec-Ch-Ua': '"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"',
+    'Sec-Ch-Ua-Mobile': '?0',
+    'Sec-Ch-Ua-Platform': '"Windows"',
+    'Sec-Fetch-Dest': 'document',
+    'Sec-Fetch-Mode': 'navigate',
+    'Sec-Fetch-Site': init.referer ? 'same-origin' : 'none',
+    'Upgrade-Insecure-Requests': '1',
     ...(init.referer ? { Referer: init.referer } : {}),
     ...(init.headers || {}),
   };
@@ -82,7 +89,7 @@ export async function fetchHtmlFromAllowedHost(
 
 const WATERMARK_LINE_PATTERNS: RegExp[] = [
   /read\s+(?:latest|more|full)\s+chapters?\s+(?:at|on)\b/i,
-  /\b(?:novelfire\.net|allnovelfull\.net|readnovelfull\.com|novelfull\.com|novelbin|lightnovelpub|freewebnovel|boxnovel)\b/i,
+  /\b(?:novelfire\.net|allnovelfull\.net|readnovelfull\.com|novelfull\.com|novels\.pl|novelbin|lightnovelpub|freewebnovel|boxnovel)\b/i,
   /if\s+you\s+find\s+any\s+errors?\s*\(broken\s+links/i,
   /please\s+let\s+us\s+know\s+so\s+we\s+can\s+fix\s+it/i,
   /you\s+can\s+use\s+(?:left|right)\s+arrow\s+keys/i,
@@ -281,7 +288,7 @@ const KNOWN_NOVEL_SEARCH_ALIASES: Array<{ match: RegExp; queries: string[] }> = 
   },
   {
     match: /eminence\s*in\s*shadow|kage\s*no\s*jitsuryokusha/i,
-    queries: ['The Eminence in Shadow', 'To Be a Power in the Shadows'],
+    queries: ['The Eminence in Shadow', 'Kage no Jitsuryokusha', 'To Be a Power in the Shadows'],
   },
 ];
 

@@ -26,11 +26,24 @@ export const allNovelFullProvider: NovelProvider = {
     const cleanQuery = query.trim();
     if (!cleanQuery) return [];
 
-    const searchUrl = `${BASE_URL}/search?keyword=${encodeURIComponent(cleanQuery)}`;
-    const { ok, html, finalUrl } = await fetchHtmlFromAllowedHost(searchUrl, ALLOWED_HOSTS, {
-      referer: `${BASE_URL}/`,
-    });
-    if (!ok || !html) return [];
+    let response: { ok: boolean; html: string; finalUrl: string } | null = null;
+    for (const baseCandidate of [BASE_URL, 'https://novgo.net']) {
+      try {
+        const res = await fetchHtmlFromAllowedHost(
+          `${baseCandidate}/search?keyword=${encodeURIComponent(cleanQuery)}`,
+          ALLOWED_HOSTS,
+          { referer: `${baseCandidate}/` }
+        );
+        if (res.ok && res.html) {
+          response = res;
+          break;
+        }
+      } catch {
+        // try next mirror host
+      }
+    }
+    if (!response) return [];
+    const { html, finalUrl } = response;
 
     const originBase = new URL(finalUrl).origin;
     const $ = cheerio.load(html);

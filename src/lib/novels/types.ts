@@ -52,4 +52,5 @@ export interface ResolvedNovelChaptersResponse {
   novelUrl: string | null;
   chapters: NovelChapterMeta[];
   attemptedSources: string[];
+  sourceDiagnostics?: Record<string, string>;
 }

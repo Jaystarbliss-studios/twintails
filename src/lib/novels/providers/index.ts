@@ -6,8 +6,9 @@ import type {
   ResolvedNovelChaptersResponse,
   ScrapedNovelChapter,
 } from '../types.ts';
-import { novelFireProvider } from './novelFireProvider.ts';
 import { allNovelFullProvider } from './allNovelFullProvider.ts';
+import { novelsPlProvider } from './novelsPlProvider.ts';
+import { novelFireProvider } from './novelFireProvider.ts';
 import { readNovelFullProvider } from './readNovelFullProvider.ts';
 import {
   assertAllowedNovelUrl,
@@ -17,8 +18,9 @@ import {
 } from './shared.ts';
 
 export const NOVEL_PROVIDERS: NovelProvider[] = [
-  novelFireProvider,
   allNovelFullProvider,
+  novelsPlProvider,
+  novelFireProvider,
   readNovelFullProvider,
 ];
 
@@ -158,6 +160,7 @@ export async function resolveNovelChapters(params: {
     : NOVEL_PROVIDERS;
 
   const attemptedSources: string[] = [];
+  const sourceDiagnostics: Record<string, string> = {};
 
   // Search providers in parallel so exact canonical matches (score 90-100) win over weak partial matches
   const providerSearchBudgetMs = process.env.VERCEL === '1' ? 5_200 : 12_000;
@@ -168,15 +171,26 @@ export async function resolveNovelChapters(params: {
         let timer: ReturnType<typeof setTimeout> | undefined;
         try {
           const timeoutPromise = new Promise<null>((resolve) => {
-            timer = setTimeout(() => resolve(null), providerSearchBudgetMs);
+            timer = setTimeout(() => {
+              sourceDiagnostics[provider.id] = 'search-timeout';
+              resolve(null);
+            }, providerSearchBudgetMs);
           });
           const found = await Promise.race([
             searchBestNovelOnProvider(provider, queryCandidates),
             timeoutPromise,
           ]);
-          if (!found) return null;
+          if (!found) {
+            if (!sourceDiagnostics[provider.id]) {
+              sourceDiagnostics[provider.id] = 'no-match';
+            }
+            return null;
+          }
+          sourceDiagnostics[provider.id] = `matched:${found.score}`;
           return { provider, match: found.match, score: found.score };
-        } catch {
+        } catch (err) {
+          sourceDiagnostics[provider.id] =
+            err instanceof Error ? `err:${err.message.slice(0, 60)}` : 'search-error';
           return null;
         } finally {
           if (timer) clearTimeout(timer);
@@ -190,8 +204,12 @@ export async function resolveNovelChapters(params: {
   for (const candidate of rankedMatches) {
     try {
       const chapters: NovelChapterMeta[] = await candidate.provider.getChapters(candidate.match.url);
-      if (chapters.length === 0) continue;
+      if (chapters.length === 0) {
+        sourceDiagnostics[candidate.provider.id] = '0-chapters';
+        continue;
+      }
 
+      sourceDiagnostics[candidate.provider.id] = `ok:${chapters.length}`;
       const resolved: ResolvedNovelChaptersResponse = {
         sourceUsed: candidate.provider.id,
         sourceName: candidate.provider.name,
@@ -200,10 +218,13 @@ export async function resolveNovelChapters(params: {
         novelUrl: candidate.match.url,
         chapters,
         attemptedSources,
+        sourceDiagnostics,
       };
       setCached(chaptersCache, cacheKey, resolved, CHAPTERS_CACHE_TTL_MS);
       return resolved;
-    } catch {
+    } catch (err) {
+      sourceDiagnostics[candidate.provider.id] =
+        err instanceof Error ? `chapters-err:${err.message.slice(0, 60)}` : 'chapters-error';
       // Gracefully fall back to the next ranked provider
     }
   }
@@ -216,6 +237,7 @@ export async function resolveNovelChapters(params: {
     novelUrl: null,
     chapters: [],
     attemptedSources,
+    sourceDiagnostics,
   };
 }
 

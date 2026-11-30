@@ -37,8 +37,9 @@ const DEFAULT_READER_SETTINGS: NovelReaderSettings = {
 };
 
 const DEFAULT_NOVEL_SOURCES: NovelSourceSummary[] = [
-  { id: 'novelfire', name: 'NovelFire', baseUrl: 'https://novelfire.net' },
   { id: 'allnovelfull', name: 'AllNovelFull', baseUrl: 'https://allnovelfull.net' },
+  { id: 'novelspl', name: 'Novels.pl', baseUrl: 'https://www.novels.pl' },
+  { id: 'novelfire', name: 'NovelFire', baseUrl: 'https://novelfire.net' },
   { id: 'readnovelfull', name: 'ReadNovelFull', baseUrl: 'https://readnovelfull.com' },
 ];
 
