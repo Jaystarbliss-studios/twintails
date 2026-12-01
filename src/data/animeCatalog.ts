@@ -2652,6 +2652,49 @@ export const ANIME_CATALOGUE: Anime[] = [
   },
 ];
 
+// Official embed-verified YouTube trailer IDs sourced from AniList metadata
+export const CURATED_TRAILER_YOUTUBE_IDS: Record<string, string> = {
+  'solo-leveling': 'HkIKAnwLZCw',
+  'jujutsu-kaisen': 'RIyb52EMx8c',
+  'demon-slayer': '6vMuWuWlW4I',
+  'attack-on-titan': 'LHtdKWJdif4',
+  'one-piece': 'MewJ5bEM-5U',
+  naruto: '-G9BqkgZXRA',
+  'naruto-shippuden': 'OkI3ZCEbx_E',
+  'dragon-ball-z': 'JXVcOKppJZE',
+  'dragon-ball-super': 'ycaU9xEEdi8',
+  bleach: '0c4IoCA5fY0',
+  'my-hero-academia': 'AhqVltWDqFA',
+  'chainsaw-man': 'v4yLeNt-kCU',
+  'black-clover': 'vUjAxk1qYzQ',
+  'hunter-x-hunter': 'd6kBeJjTGnY',
+  'fullmetal-alchemist-brotherhood': '1ac3_YdSSy0',
+  'death-note': 'NlJZ-YgAt-c',
+  'spy-x-family': '_VRxEEBa1XU',
+  'tokyo-revengers': 'nYQUVwwD-H4',
+  'one-punch-man': 'RzmFKUDOUgw',
+  'vinland-saga': '5xqEp7R9SYM',
+  'blue-lock': '5YBL7fx94RU',
+  haikyuu: '9kLRkH9zC5k',
+  'demon-slayer-mugen-train': '23riEOmDOgM',
+  'jujutsu-kaisen-0': '2docezZl574',
+  'your-name': 'k4xGqY5IDBE',
+  'spirited-away': 'ByXuk9QqQkk',
+  frieren: 'tR8YH0G67Rk',
+  'reincarnated-as-a-slime': 'QsS7AzXCwKA',
+  horimiya: 'tryurXgGqkI',
+  'steins-gate': '27OZc-ku6is',
+  mushishi: 'h371H0KIuPo',
+  'odd-taxi': 'esrwdJif-vc',
+};
+
+for (const animeItem of ANIME_CATALOGUE) {
+  const verifiedTrailer = CURATED_TRAILER_YOUTUBE_IDS[animeItem.id];
+  if (verifiedTrailer && !animeItem.trailerYoutubeId) {
+    animeItem.trailerYoutubeId = verifiedTrailer;
+  }
+}
+
 export const DAYS_OF_WEEK = [
   'Monday',
   'Tuesday',

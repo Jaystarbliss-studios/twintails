@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   DEFAULT_BROWSE_FILTERS,
+  buildHeroTrailerEmbedUrl,
   buildHeroTrendingSlides,
   computeCommunityRatingStats,
   filterAndSortAnime,
@@ -17,9 +18,11 @@ import {
   isEpisodeCompleted,
   mergeCatalogWithOverrides,
   pickRandomSlideIndex,
+  sanitizeYoutubeVideoId,
   validateAuthCredentials,
   validateReviewInput,
 } from './catalogLogic';
+import { CURATED_TRAILER_YOUTUBE_IDS } from '../data/animeCatalog';
 import type { Anime, AnimeReview, WatchHistoryEntry, WatchlistEntry } from '../types/anime';
 
 const sampleCatalog: Anime[] = [
@@ -393,4 +396,41 @@ test('pickRandomSlideIndex avoids repeating the previous starting index on reloa
   assert.notEqual(next, 0);
   assert.ok(next >= 0 && next < 10);
 });
+
+test('sanitizeYoutubeVideoId trims whitespace, parses URLs, and rejects unsafe input', () => {
+  assert.equal(sanitizeYoutubeVideoId('LHtdKWJdif4\t'), 'LHtdKWJdif4');
+  assert.equal(
+    sanitizeYoutubeVideoId('https://www.youtube.com/watch?v=HkIKAnwLZCw&t=5s'),
+    'HkIKAnwLZCw'
+  );
+  assert.equal(sanitizeYoutubeVideoId('https://youtu.be/RIyb52EMx8c'), 'RIyb52EMx8c');
+  assert.equal(sanitizeYoutubeVideoId('javascript:alert(1)'), undefined);
+  assert.equal(sanitizeYoutubeVideoId('too-short'), undefined);
+});
+
+test('buildHeroTrailerEmbedUrl builds muted autoplaying nocookie embed URLs', () => {
+  const url = buildHeroTrailerEmbedUrl('HkIKAnwLZCw', {
+    startSeconds: 6,
+    origin: 'https://twintails.cc.cd',
+  });
+  assert.ok(url);
+  assert.ok(url.startsWith('https://www.youtube-nocookie.com/embed/HkIKAnwLZCw?'));
+  const parsed = new URL(url);
+  assert.equal(parsed.searchParams.get('autoplay'), '1');
+  assert.equal(parsed.searchParams.get('mute'), '1');
+  assert.equal(parsed.searchParams.get('controls'), '0');
+  assert.equal(parsed.searchParams.get('playsinline'), '1');
+  assert.equal(parsed.searchParams.get('playlist'), 'HkIKAnwLZCw');
+  assert.equal(parsed.searchParams.get('origin'), 'https://twintails.cc.cd');
+  assert.equal(buildHeroTrailerEmbedUrl('bad<script>'), null);
+});
+
+test('curated trailer map supplies valid 11-char YouTube IDs for featured anime', () => {
+  const entries = Object.entries(CURATED_TRAILER_YOUTUBE_IDS);
+  assert.ok(entries.length >= 30);
+  for (const [, ytId] of entries) {
+    assert.equal(sanitizeYoutubeVideoId(ytId), ytId);
+  }
+});
+
 

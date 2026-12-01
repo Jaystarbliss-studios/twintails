@@ -655,3 +655,68 @@ export function pickRandomSlideIndex(
   }
   return raw;
 }
+
+const YOUTUBE_ID_RE = /^[a-zA-Z0-9_-]{11}$/;
+
+export function sanitizeYoutubeVideoId(raw?: string | null): string | undefined {
+  if (!raw) return undefined;
+  const trimmed = String(raw).trim();
+  if (!trimmed) return undefined;
+
+  if (YOUTUBE_ID_RE.test(trimmed)) {
+    return trimmed;
+  }
+
+  try {
+    const parsed = new URL(trimmed);
+    const host = parsed.hostname.toLowerCase();
+    if (host.includes('youtube.com') || host.includes('youtube-nocookie.com')) {
+      const fromQuery = parsed.searchParams.get('v')?.trim();
+      if (fromQuery && YOUTUBE_ID_RE.test(fromQuery)) return fromQuery;
+      const parts = parsed.pathname.split('/').filter(Boolean);
+      const embedIdx = parts.findIndex((p) => p === 'embed' || p === 'shorts' || p === 'v');
+      if (embedIdx >= 0 && parts[embedIdx + 1] && YOUTUBE_ID_RE.test(parts[embedIdx + 1])) {
+        return parts[embedIdx + 1];
+      }
+    } else if (host === 'youtu.be') {
+      const candidate = parsed.pathname.replace(/^\/+/, '').split('/')[0]?.trim();
+      if (candidate && YOUTUBE_ID_RE.test(candidate)) return candidate;
+    }
+  } catch {
+    return undefined;
+  }
+
+  return undefined;
+}
+
+export function buildHeroTrailerEmbedUrl(
+  rawVideoId: string,
+  options?: { startSeconds?: number; origin?: string }
+): string | null {
+  const videoId = sanitizeYoutubeVideoId(rawVideoId);
+  if (!videoId) return null;
+
+  const startSeconds = Math.max(0, Math.min(60, Math.floor(options?.startSeconds ?? 6)));
+  const params = new URLSearchParams({
+    autoplay: '1',
+    mute: '1',
+    controls: '0',
+    rel: '0',
+    modestbranding: '1',
+    playsinline: '1',
+    loop: '1',
+    playlist: videoId,
+    iv_load_policy: '3',
+    disablekb: '1',
+    fs: '0',
+    enablejsapi: '1',
+    start: String(startSeconds),
+  });
+
+  if (options?.origin && /^https?:\/\//i.test(options.origin)) {
+    params.set('origin', options.origin);
+  }
+
+  return `https://www.youtube-nocookie.com/embed/${videoId}?${params.toString()}`;
+}
+

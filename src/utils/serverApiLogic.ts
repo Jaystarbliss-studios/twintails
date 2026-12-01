@@ -353,6 +353,7 @@ export async function searchAniListCatalog(params: {
           title { english romaji native }
           coverImage { extraLarge large }
           bannerImage
+          trailer { id site }
           description(asHtml: false)
           genres
           seasonYear
@@ -467,6 +468,7 @@ export async function fetchAniListMediaById(params: {
         title { english romaji native }
         coverImage { extraLarge large }
         bannerImage
+        trailer { id site }
         description(asHtml: false)
         genres
         seasonYear

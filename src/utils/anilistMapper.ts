@@ -30,6 +30,10 @@ export interface AniListMediaResult {
     large?: string;
   };
   bannerImage?: string;
+  trailer?: {
+    id?: string;
+    site?: string;
+  } | null;
   description?: string;
   genres?: string[];
   seasonYear?: number;
@@ -212,6 +216,12 @@ export function mapAniListMediaToAnime(media: AniListMediaResult): Anime {
     id,
     slug: id,
     anilistId: media.id,
+    trailerYoutubeId:
+      media.trailer?.site?.toLowerCase() === 'youtube' &&
+      typeof media.trailer.id === 'string' &&
+      /^[a-zA-Z0-9_-]{11}$/.test(media.trailer.id.trim())
+        ? media.trailer.id.trim()
+        : undefined,
     title,
     alternativeTitle,
     synopsis:

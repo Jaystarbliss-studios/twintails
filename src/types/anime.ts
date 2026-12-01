@@ -104,6 +104,7 @@ export interface Anime {
   fallbackPosterImage?: string;
   fallbackCoverImage?: string;
   anilistId?: number;
+  trailerYoutubeId?: string;
   linkedMangaSlug?: string;
   linkedNovelSlug?: string;
   broadcastDay?: 'Monday' | 'Tuesday' | 'Wednesday' | 'Thursday' | 'Friday' | 'Saturday' | 'Sunday';
