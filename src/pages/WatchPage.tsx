@@ -101,6 +101,7 @@ import {
   brightnessToPercent,
   computeAdjustedBrightness,
   computeAdjustedVolume,
+  computeSwipeSliderFillPercent,
   computeVisualSwipeDeltas,
   DEFAULT_BRIGHTNESS,
   formatSeekBadgeLabel,
@@ -109,11 +110,14 @@ import {
   isVerticalSwipeGesture,
   mapSurfaceCoordinates,
   resolveDesktopClickZone,
+  resolveEpisodeInitialPosition,
   resolveMobileSwipeZone,
+  resolveSurfaceSingleTapAction,
   SEEK_ACCUMULATE_WINDOW_MS,
   SEEK_STEP_SECONDS,
   type DesktopClickZone,
   type MobileSwipeZone,
+  type PendingTrackSwitchPosition,
 } from '../utils/playerGestureLogic';
 import {
   EMPTY_SKIP_TIMES,
@@ -331,6 +335,7 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
   const seekAccumulateRef = useRef<number>(0);
   const playPauseBadgeTimerRef = useRef<number | null>(null);
   const swipeHudTimerRef = useRef<number | null>(null);
+  const swipeHudFadeTimerRef = useRef<number | null>(null);
   const lastTouchTapRef = useRef<{ time: number; zone: DesktopClickZone } | null>(null);
   const singleTapTimerRef = useRef<number | null>(null);
 
@@ -425,6 +430,7 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
     kind: MobileSwipeZone;
     percent: number;
   } | null>(null);
+  const [swipeHudVisible, setSwipeHudVisible] = useState(false);
 
   const [quality, setQuality] = useState<VideoQuality>(profile?.preferredQuality || '1080p');
   const [streamQuality, setStreamQuality] = useState<string>('auto');
@@ -518,11 +524,9 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
     licenseNote: '',
   });
   const [savingSource, setSavingSource] = useState(false);
-  const pendingQualitySwitchRef = useRef<{
-    time: number;
-    wasPlaying: boolean;
-    rate: number;
-  } | null>(null);
+  const [pendingTrackSwitch, setPendingTrackSwitch] =
+    useState<PendingTrackSwitchPosition | null>(null);
+  const pendingQualitySwitchRef = useRef<PendingTrackSwitchPosition | null>(null);
 
   // Daily 10-Episode Free Allowance (8:00 AM Africa/Lagos Reset)
   const isUnlimitedViewer = Boolean(isAdmin || isVerifiedStudent);
@@ -919,6 +923,16 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
   const resumeTargetRef = useRef<number>(0);
   resumeTargetRef.current = resumeTargetSeconds;
 
+  const videoPlayerInitialPosition = useMemo(
+    () =>
+      resolveEpisodeInitialPosition({
+        currentEpisodeId: episode?.id ?? '',
+        resumeTargetSeconds,
+        pendingTrackSwitch,
+      }),
+    [episode?.id, resumeTargetSeconds, pendingTrackSwitch]
+  );
+
   // Reset state when episode changes
   useEffect(() => {
     setIsPlaying(false);
@@ -935,9 +949,18 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
     lastSavedSecRef.current = -1;
     restoredPositionRef.current = null;
     userHasSeekedRef.current = false;
+    pendingQualitySwitchRef.current = null;
+    setPendingTrackSwitch(null);
     if (episode) {
       setCurrentTime(resumeTargetRef.current);
       setDuration(episode.durationSeconds);
+      if (videoRef.current && resumeTargetRef.current <= 1) {
+        try {
+          videoRef.current.currentTime = 0;
+        } catch {
+          // ignore if video element is reloading
+        }
+      }
     }
   }, [anime?.id, episode?.id]);
 
@@ -1292,6 +1315,8 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
       if (playPauseBadgeTimerRef.current !== null)
         window.clearTimeout(playPauseBadgeTimerRef.current);
       if (swipeHudTimerRef.current !== null) window.clearTimeout(swipeHudTimerRef.current);
+      if (swipeHudFadeTimerRef.current !== null)
+        window.clearTimeout(swipeHudFadeTimerRef.current);
       if (singleTapTimerRef.current !== null) window.clearTimeout(singleTapTimerRef.current);
     };
   }, [stopHoldSpeed]);
@@ -1417,17 +1442,30 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
       window.clearTimeout(swipeHudTimerRef.current);
       swipeHudTimerRef.current = null;
     }
+    if (swipeHudFadeTimerRef.current !== null) {
+      window.clearTimeout(swipeHudFadeTimerRef.current);
+      swipeHudFadeTimerRef.current = null;
+    }
     setSwipeHud({ kind, percent });
+    setSwipeHudVisible(true);
   }, []);
 
   const scheduleHideSwipeHud = useCallback(() => {
     if (swipeHudTimerRef.current !== null) {
       window.clearTimeout(swipeHudTimerRef.current);
     }
+    if (swipeHudFadeTimerRef.current !== null) {
+      window.clearTimeout(swipeHudFadeTimerRef.current);
+      swipeHudFadeTimerRef.current = null;
+    }
     swipeHudTimerRef.current = window.setTimeout(() => {
-      setSwipeHud(null);
+      setSwipeHudVisible(false);
       swipeHudTimerRef.current = null;
-    }, 850);
+      swipeHudFadeTimerRef.current = window.setTimeout(() => {
+        setSwipeHud(null);
+        swipeHudFadeTimerRef.current = null;
+      }, 320);
+    }, 650);
   }, []);
 
   const isInteractiveOverlayTarget = (target: EventTarget | null): boolean => {
@@ -1601,11 +1639,19 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
           })
         : { normalizedX: 0.5, normalizedY: 0.5 };
       const zone = resolveDesktopClickZone(coords.normalizedX);
+      const isTouch = start.pointerType === 'touch' || start.pointerType === 'pen';
+      const singleTapAction = resolveSurfaceSingleTapAction(zone, isTouch);
 
-      const isTouch =
-        start.pointerType === 'touch' ||
-        start.pointerType === 'pen' ||
-        isTouchMobileViewport();
+      // Clicking or tapping anywhere in the middle zone immediately pauses/plays
+      if (singleTapAction === 'toggle_play') {
+        if (singleTapTimerRef.current !== null) {
+          window.clearTimeout(singleTapTimerRef.current);
+          singleTapTimerRef.current = null;
+        }
+        togglePlayWithFeedback();
+        revealControls();
+        return;
+      }
 
       if (isTouch) {
         const now = Date.now();
@@ -1630,30 +1676,22 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
         }
 
         lastTouchTapRef.current = { time: now, zone };
-        if (zone === 'left' || zone === 'right') {
-          if (singleTapTimerRef.current !== null) {
-            window.clearTimeout(singleTapTimerRef.current);
-          }
-          singleTapTimerRef.current = window.setTimeout(() => {
-            singleTapTimerRef.current = null;
-            handlePlayerSurfaceTap(true);
-          }, 260);
-          return;
+        if (singleTapTimerRef.current !== null) {
+          window.clearTimeout(singleTapTimerRef.current);
         }
-
-        handlePlayerSurfaceTap(true);
+        singleTapTimerRef.current = window.setTimeout(() => {
+          singleTapTimerRef.current = null;
+          handlePlayerSurfaceTap(true);
+        }, 260);
         return;
       }
 
-      // Desktop / Laptop mouse click zones: Left (-10s) | Center (Play/Pause) | Right (+10s)
-      if (zone === 'left') {
+      // Desktop / Laptop mouse edge clicks: Left (-10s) | Right (+10s)
+      if (singleTapAction === 'seek_back') {
         performIncrementalSeek(-SEEK_STEP_SECONDS);
         revealControls();
-      } else if (zone === 'right') {
+      } else if (singleTapAction === 'seek_forward') {
         performIncrementalSeek(SEEK_STEP_SECONDS);
-        revealControls();
-      } else {
-        togglePlayWithFeedback();
         revealControls();
       }
     },
@@ -1716,11 +1754,14 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
     const v = videoRef.current;
     const savedTime = v && Number.isFinite(v.currentTime) ? v.currentTime : currentTime;
     const wasPlaying = v ? !v.paused : isPlaying;
-    pendingQualitySwitchRef.current = {
-      time: savedTime,
+    const switchState: PendingTrackSwitchPosition = {
+      episodeId: episode?.id ?? '',
+      positionSeconds: savedTime,
       wasPlaying,
       rate: playbackRate,
     };
+    pendingQualitySwitchRef.current = switchState;
+    setPendingTrackSwitch(switchState);
     setQuality(newQuality as VideoQuality);
   };
 
@@ -1731,11 +1772,14 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
     const savedTime = v && Number.isFinite(v.currentTime) ? v.currentTime : currentTime;
     const wasPlaying = v ? !v.paused : isPlaying;
 
-    pendingQualitySwitchRef.current = {
-      time: savedTime,
+    const switchState: PendingTrackSwitchPosition = {
+      episodeId: episode?.id ?? '',
+      positionSeconds: savedTime,
       wasPlaying,
       rate: playbackRate,
     };
+    pendingQualitySwitchRef.current = switchState;
+    setPendingTrackSwitch(switchState);
 
     setAudioTrack(nextTrack);
     try {
@@ -2957,7 +3001,7 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
                       controlsMode="external"
                       fillContainer={isFullscreen}
                       externalVideoRef={videoRef}
-                      initialPositionSeconds={currentTime > 1 ? currentTime : resumeTargetSeconds}
+                      initialPositionSeconds={videoPlayerInitialPosition}
                       videoBrightness={brightness}
                       disableInternalClick
                       isAdmin={isAdmin}
@@ -2975,6 +3019,31 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
                         v.volume = volume;
                         v.muted = isMuted;
                         v.playbackRate = playbackRate;
+
+                        if (pendingQualitySwitchRef.current) {
+                          const pending = pendingQualitySwitchRef.current;
+                          pendingQualitySwitchRef.current = null;
+                          if (pending.episodeId === episode.id) {
+                            if (
+                              pending.positionSeconds > 0.5 &&
+                              (!Number.isFinite(v.duration) || pending.positionSeconds < v.duration - 0.5)
+                            ) {
+                              try {
+                                v.currentTime = pending.positionSeconds;
+                                setCurrentTime(pending.positionSeconds);
+                              } catch {
+                                // ignore if HLS startPosition will seek on canplay
+                              }
+                            }
+                            v.playbackRate = pending.rate || playbackRate;
+                            restoredPositionRef.current = episode.id;
+                            if (pending.wasPlaying) {
+                              void v.play().catch(() => {});
+                            }
+                            return;
+                          }
+                        }
+
                         if (partyStateRef.current && partyStateRef.current.episodeId === episode.id) {
                           applyRemotePlayback(partyStateRef.current, true);
                           restoredPositionRef.current = episode.id;
@@ -3083,23 +3152,30 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
                         v.muted = isMuted;
                         v.playbackRate = playbackRate;
 
-                        // Seamless mid-playback quality or audio track switch restoration
+                        // Seamless mid-playback quality or audio track switch restoration (same episode only)
                         if (pendingQualitySwitchRef.current) {
                           const pending = pendingQualitySwitchRef.current;
                           pendingQualitySwitchRef.current = null;
-                          if (pending.time > 0.5 && (!Number.isFinite(v.duration) || pending.time < v.duration - 0.5)) {
-                            try {
-                              v.currentTime = pending.time;
-                              setCurrentTime(pending.time);
-                            } catch {
-                              // ignore
+                          setPendingTrackSwitch(null);
+                          if (pending.episodeId === episode.id) {
+                            if (
+                              pending.positionSeconds > 0.5 &&
+                              (!Number.isFinite(v.duration) || pending.positionSeconds < v.duration - 0.5)
+                            ) {
+                              try {
+                                v.currentTime = pending.positionSeconds;
+                                setCurrentTime(pending.positionSeconds);
+                              } catch {
+                                // ignore
+                              }
                             }
+                            v.playbackRate = pending.rate || playbackRate;
+                            restoredPositionRef.current = episode.id;
+                            if (pending.wasPlaying) {
+                              void v.play().catch(() => {});
+                            }
+                            return;
                           }
-                          v.playbackRate = pending.rate || playbackRate;
-                          if (pending.wasPlaying) {
-                            void v.play().catch(() => {});
-                          }
-                          return;
                         }
 
                         if (partyStateRef.current && partyStateRef.current.episodeId === episode.id) {
@@ -3254,40 +3330,42 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
                     </div>
                   )}
 
-                  {/* Mobile Fullscreen Volume / Brightness Swipe HUD */}
+                  {/* Vertical Translucent Edge Sliders — Volume (Left) & Brightness (Right) */}
                   {swipeHud && (
-                    <div className="pointer-events-none absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 z-30 flex items-center gap-3 px-4 py-3 rounded-xl bg-black/80 border border-white/15 text-white backdrop-blur-md shadow-2xl min-w-[175px]">
+                    <div
+                      className={`pointer-events-none absolute top-1/2 -translate-y-1/2 z-30 flex flex-col items-center justify-between gap-2 py-2.5 px-2 h-[58%] min-h-[124px] max-h-[248px] rounded-full bg-black/25 backdrop-blur-[2px] border border-white/15 text-white transition-opacity duration-300 ${
+                        swipeHud.kind === 'brightness'
+                          ? 'right-3 sm:right-5'
+                          : 'left-3 sm:left-5'
+                      } ${swipeHudVisible ? 'opacity-100' : 'opacity-0'}`}
+                    >
                       {swipeHud.kind === 'brightness' ? (
-                        <Sun className="w-5 h-5 text-amber-300 shrink-0" />
+                        <Sun className="w-4 h-4 text-amber-300/95 shrink-0 drop-shadow" />
                       ) : swipeHud.percent === 0 ? (
-                        <VolumeX className="w-5 h-5 text-madder-400 shrink-0" />
+                        <VolumeX className="w-4 h-4 text-madder-400/95 shrink-0 drop-shadow" />
                       ) : (
-                        <Volume2 className="w-5 h-5 text-madder-400 shrink-0" />
+                        <Volume2 className="w-4 h-4 text-madder-400/95 shrink-0 drop-shadow" />
                       )}
-                      <div className="flex-1 space-y-1">
-                        <div className="flex items-center justify-between text-[11px] font-mono">
-                          <span className="text-slate-300">
-                            {swipeHud.kind === 'brightness' ? 'Brightness' : 'Volume'}
-                          </span>
-                          <span className="font-semibold text-white tabular-nums">
-                            {swipeHud.percent}%
-                          </span>
-                        </div>
-                        <div className="w-full h-1.5 rounded-full bg-white/20 overflow-hidden">
-                          <div
-                            className={`h-full rounded-full ${
-                              swipeHud.kind === 'brightness' ? 'bg-amber-300' : 'bg-madder-500'
-                            }`}
-                            style={{
-                              width: `${
-                                swipeHud.kind === 'brightness'
-                                  ? Math.min(100, Math.max(0, ((swipeHud.percent - 20) / 130) * 100))
-                                  : Math.min(100, Math.max(0, swipeHud.percent))
-                              }%`,
-                            }}
-                          />
-                        </div>
+
+                      <div className="relative w-1.5 flex-1 min-h-[72px] rounded-full bg-white/20 overflow-hidden">
+                        <div
+                          className={`absolute inset-x-0 bottom-0 rounded-full transition-[height] duration-75 ${
+                            swipeHud.kind === 'brightness'
+                              ? 'bg-amber-300/85'
+                              : 'bg-madder-500/85'
+                          }`}
+                          style={{
+                            height: `${computeSwipeSliderFillPercent(
+                              swipeHud.kind,
+                              swipeHud.percent
+                            )}%`,
+                          }}
+                        />
                       </div>
+
+                      <span className="text-[10px] font-mono font-semibold text-white/90 tabular-nums leading-none drop-shadow">
+                        {swipeHud.percent}%
+                      </span>
                     </div>
                   )}
 

@@ -4,10 +4,21 @@ import { VitePWA } from 'vite-plugin-pwa';
 import fs from 'fs';
 import path from 'path';
 import {defineConfig} from 'vite';
+import { injectAbsoluteOgMetadata, resolveBuildSiteOrigin } from './src/utils/ogMetadata.ts';
 
 export default defineConfig(() => {
+  const buildSiteOrigin = resolveBuildSiteOrigin(process.env);
   return {
     plugins: [
+      {
+        name: 'inject-absolute-og-metadata',
+        transformIndexHtml: {
+          order: 'post',
+          handler(html) {
+            return buildSiteOrigin ? injectAbsoluteOgMetadata(html, buildSiteOrigin, '/') : html;
+          },
+        },
+      },
       react(),
       tailwindcss(),
       VitePWA({
@@ -16,6 +27,7 @@ export default defineConfig(() => {
           'favicon.svg',
           'favicon-32x32.png',
           'apple-touch-icon.png',
+          'og-image.png',
           'pwa-192x192.png',
           'pwa-512x512.png',
           'pwa-maskable-512x512.png',
@@ -55,7 +67,7 @@ export default defineConfig(() => {
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
           navigateFallback: '/index.html',
-          navigateFallbackDenylist: [/^\/api\//, /^\/ws\//],
+          navigateFallbackDenylist: [/^\/api\//, /^\/ws\//, /\.(?:png|jpg|jpeg|svg|ico|webp)$/i],
           runtimeCaching: [
             {
               urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,

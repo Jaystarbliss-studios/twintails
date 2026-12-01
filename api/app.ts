@@ -13,6 +13,10 @@ import {
   resolveEpisodeSkipTimes,
   saveAdminSkipOverride,
 } from '../src/utils/skipTimesResolver.ts';
+import {
+  buildSocialPreviewHtml,
+  resolveRequestOrigin,
+} from '../src/utils/ogMetadata.ts';
 
 const serverAllowanceLedger = new Map<string, Set<string>>();
 
@@ -314,10 +318,36 @@ async function handleSkipTimesGet(searchParams: URLSearchParams) {
   });
 }
 
+function handleSocialPreviewHtml(request: Request, searchParams: URLSearchParams) {
+  const origin = resolveRequestOrigin({
+    forwardedHost: request.headers.get('x-forwarded-host'),
+    host: request.headers.get('host'),
+    forwardedProto: request.headers.get('x-forwarded-proto'),
+    requestUrl: request.url,
+    envOrigin: process.env.APP_URL || process.env.VERCEL_PROJECT_PRODUCTION_URL,
+  });
+  const rawPath = (searchParams.get('path') || '/').trim();
+  const safePath = rawPath.startsWith('/') ? rawPath : `/${rawPath}`;
+  const html = buildSocialPreviewHtml({
+    origin,
+    pathname: safePath,
+  });
+  return new Response(html, {
+    status: 200,
+    headers: {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Cache-Control': 'public, max-age=300, s-maxage=600',
+    },
+  });
+}
+
 export async function GET(request: Request) {
   const { pathname, searchParams } = new URL(request.url);
   const route = searchParams.get('__route') || '';
 
+  if (route === 'og-html') {
+    return handleSocialPreviewHtml(request, searchParams);
+  }
   if (route === 'allowance-status' || pathname.endsWith('/allowance/status')) {
     return handleAllowanceStatus(request, searchParams);
   }

@@ -11,6 +11,23 @@
           "value": "public, max-age=31536000, immutable"
         }
       ]
+    },
+    {
+      "source": "/og-image.png",
+      "headers": [
+        {
+          "key": "Content-Type",
+          "value": "image/png"
+        },
+        {
+          "key": "Cache-Control",
+          "value": "public, max-age=86400, s-maxage=86400"
+        },
+        {
+          "key": "Access-Control-Allow-Origin",
+          "value": "*"
+        }
+      ]
     }
   ],
   "rewrites": [
@@ -87,7 +104,18 @@
       "destination": "/api/app?__route=skip-override"
     },
     {
-      "source": "/((?!api/|assets/|media/|src/assets/).*)",
+      "source": "/((?!api/|assets/|media/|src/assets/|.*\\.[a-zA-Z0-9]+$).*)",
+      "has": [
+        {
+          "type": "header",
+          "key": "user-agent",
+          "value": ".*(WhatsApp|whatsapp|facebookexternalhit|Facebot|Twitterbot|Slackbot|Discordbot|TelegramBot|LinkedInBot|Pinterest|SkypeUriPreview|Viber|Line|Snapchat|Applebot).*"
+        }
+      ],
+      "destination": "/api/app?__route=og-html&path=/$1"
+    },
+    {
+      "source": "/((?!api/|assets/|media/|src/assets/|.*\\.[a-zA-Z0-9]+$).*)",
       "destination": "/index.html"
     }
   ]

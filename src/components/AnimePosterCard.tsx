@@ -1,7 +1,8 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useId, useState } from 'react';
 import { Star } from 'lucide-react';
 import type { Anime } from '../types/anime';
 import { formatSeasonSummary, getCardBadges } from '../utils/catalogLogic';
+import { ANIME_CONTEXT_MENU_EVENT, AnimeContextMenu } from './AnimeContextMenu';
 
 interface AnimePosterCardProps {
   anime: Anime;
@@ -15,12 +16,15 @@ interface AnimePosterCardProps {
 export function AnimePosterCard({
   anime,
   onOpenDetails,
+  onQuickPlay,
   compact = false,
   directWatchOnly = false,
   homepageMode = false,
 }: AnimePosterCardProps) {
   const [imgSrc, setImgSrc] = useState(anime.posterImage || anime.fallbackPosterImage || '');
   const [imgError, setImgError] = useState(false);
+  const [contextMenu, setContextMenu] = useState<{ x: number; y: number } | null>(null);
+  const menuId = useId();
 
   useEffect(() => {
     setImgSrc(anime.posterImage || anime.fallbackPosterImage || '');
@@ -32,9 +36,20 @@ export function AnimePosterCard({
   const briefGenres = anime.genres.slice(0, 2).join(', ');
 
   const handleOpen = () => onOpenDetails(anime);
+  const handleCloseMenu = useCallback(() => setContextMenu(null), []);
+
+  const handleContextMenu = (e: React.MouseEvent<HTMLElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    window.dispatchEvent(
+      new CustomEvent(ANIME_CONTEXT_MENU_EVENT, { detail: { menuId } })
+    );
+    setContextMenu({ x: e.clientX, y: e.clientY });
+  };
 
   return (
     <article
+      onContextMenu={handleContextMenu}
       className={`group flex flex-col shrink-0 ${
         compact ? 'w-[120px] sm:w-[184px] lg:w-[208px]' : 'w-full'
       }`}
@@ -123,6 +138,17 @@ export function AnimePosterCard({
           </p>
         )}
       </div>
+      {contextMenu && (
+        <AnimeContextMenu
+          anime={anime}
+          x={contextMenu.x}
+          y={contextMenu.y}
+          menuId={menuId}
+          onClose={handleCloseMenu}
+          onOpenDetails={onOpenDetails}
+          onQuickPlay={onQuickPlay}
+        />
+      )}
     </article>
   );
 }

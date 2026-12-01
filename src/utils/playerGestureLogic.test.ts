@@ -3,14 +3,18 @@ import assert from 'node:assert/strict';
 import {
   accumulateSeekDelta,
   brightnessToPercent,
+  clampContextMenuPosition,
   computeAdjustedBrightness,
   computeAdjustedVolume,
+  computeSwipeSliderFillPercent,
   computeVisualSwipeDeltas,
   formatSeekBadgeLabel,
   isVerticalSwipeGesture,
   mapSurfaceCoordinates,
   resolveDesktopClickZone,
+  resolveEpisodeInitialPosition,
   resolveMobileSwipeZone,
+  resolveSurfaceSingleTapAction,
 } from './playerGestureLogic.ts';
 
 describe('playerGestureLogic', () => {
@@ -116,4 +120,106 @@ describe('playerGestureLogic', () => {
     assert.equal(acc, -20);
     assert.equal(formatSeekBadgeLabel(acc), '-20 seconds');
   });
+
+  it('preserves position on same-episode Sub/Dub switch but starts at 0 on new episode', () => {
+    // Switching Sub -> Dub on Episode 12 preserves Episode 12 timestamp
+    assert.equal(
+      resolveEpisodeInitialPosition({
+        currentEpisodeId: 'ep-12',
+        resumeTargetSeconds: 0,
+        pendingTrackSwitch: {
+          episodeId: 'ep-12',
+          positionSeconds: 742,
+          wasPlaying: true,
+          rate: 1,
+        },
+      }),
+      742
+    );
+
+    // Moving from Episode 12 -> Episode 13 MUST ignore Episode 12's track switch timestamp
+    assert.equal(
+      resolveEpisodeInitialPosition({
+        currentEpisodeId: 'ep-13',
+        resumeTargetSeconds: 0,
+        pendingTrackSwitch: {
+          episodeId: 'ep-12',
+          positionSeconds: 1410,
+          wasPlaying: true,
+          rate: 1,
+        },
+      }),
+      0
+    );
+
+    // Moving to an episode that has its own unfinished saved progress resumes that episode's progress
+    assert.equal(
+      resolveEpisodeInitialPosition({
+        currentEpisodeId: 'ep-13',
+        resumeTargetSeconds: 315,
+        pendingTrackSwitch: null,
+      }),
+      315
+    );
+  });
+
+  it('always toggles play/pause when clicking or tapping the center zone on desktop and touch', () => {
+    assert.equal(resolveSurfaceSingleTapAction('center', false), 'toggle_play');
+    assert.equal(resolveSurfaceSingleTapAction('center', true), 'toggle_play');
+    assert.equal(resolveSurfaceSingleTapAction('left', false), 'seek_back');
+    assert.equal(resolveSurfaceSingleTapAction('right', false), 'seek_forward');
+    assert.equal(resolveSurfaceSingleTapAction('left', true), 'toggle_controls');
+    assert.equal(resolveSurfaceSingleTapAction('right', true), 'toggle_controls');
+  });
+
+  it('computes vertical swipe slider fill percentages accurately for volume and brightness', () => {
+    assert.equal(computeSwipeSliderFillPercent('volume', 0), 0);
+    assert.equal(computeSwipeSliderFillPercent('volume', 50), 50);
+    assert.equal(computeSwipeSliderFillPercent('volume', 100), 100);
+    assert.equal(computeSwipeSliderFillPercent('brightness', 20), 0);
+    assert.equal(computeSwipeSliderFillPercent('brightness', 150), 100);
+    assert.equal(Math.round(computeSwipeSliderFillPercent('brightness', 85)), 50);
+  });
+
+  it('clamps right-click context menu coordinates cleanly inside viewport bounds', () => {
+    // Normal position inside viewport
+    assert.deepEqual(
+      clampContextMenuPosition({
+        x: 200,
+        y: 180,
+        menuWidth: 232,
+        menuHeight: 260,
+        viewportWidth: 1280,
+        viewportHeight: 720,
+      }),
+      { left: 200, top: 180 }
+    );
+
+    // Near bottom-right corner gets clamped with margin
+    assert.deepEqual(
+      clampContextMenuPosition({
+        x: 1250,
+        y: 700,
+        menuWidth: 232,
+        menuHeight: 260,
+        viewportWidth: 1280,
+        viewportHeight: 720,
+      }),
+      { left: 1036, top: 448 }
+    );
+
+    // Negative / top-left edge gets clamped to margin
+    assert.deepEqual(
+      clampContextMenuPosition({
+        x: -10,
+        y: 2,
+        menuWidth: 232,
+        menuHeight: 260,
+        viewportWidth: 1280,
+        viewportHeight: 720,
+      }),
+      { left: 12, top: 12 }
+    );
+  });
 });
+

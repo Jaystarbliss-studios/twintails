@@ -143,3 +143,85 @@ export function formatSeekBadgeLabel(deltaSeconds: number): string {
   const abs = Math.abs(rounded);
   return `${sign}${abs} ${abs === 1 ? 'second' : 'seconds'}`;
 }
+
+export interface PendingTrackSwitchPosition {
+  episodeId: string;
+  positionSeconds: number;
+  wasPlaying: boolean;
+  rate: number;
+}
+
+/**
+ * Resolves the initial playback position for the active episode.
+ * Preserves playback time ONLY when switching Sub/Dub or quality on the SAME episode;
+ * navigating to a different episode starts at 0 (or that episode's own unfinished resume point).
+ */
+export function resolveEpisodeInitialPosition(params: {
+  currentEpisodeId: string;
+  resumeTargetSeconds: number;
+  pendingTrackSwitch: PendingTrackSwitchPosition | null;
+}): number {
+  const { currentEpisodeId, resumeTargetSeconds, pendingTrackSwitch } = params;
+  if (
+    currentEpisodeId &&
+    pendingTrackSwitch &&
+    pendingTrackSwitch.episodeId === currentEpisodeId &&
+    Number.isFinite(pendingTrackSwitch.positionSeconds) &&
+    pendingTrackSwitch.positionSeconds > 1
+  ) {
+    return pendingTrackSwitch.positionSeconds;
+  }
+  return Number.isFinite(resumeTargetSeconds) && resumeTargetSeconds > 1
+    ? resumeTargetSeconds
+    : 0;
+}
+
+export type SurfaceSingleTapAction =
+  | 'seek_back'
+  | 'seek_forward'
+  | 'toggle_play'
+  | 'toggle_controls';
+
+/**
+ * Resolves single click / single tap action on the video surface.
+ * Clicking or tapping the middle zone always toggles play/pause immediately.
+ */
+export function resolveSurfaceSingleTapAction(
+  zone: DesktopClickZone,
+  isTouch: boolean
+): SurfaceSingleTapAction {
+  if (zone === 'center') return 'toggle_play';
+  if (isTouch) return 'toggle_controls';
+  return zone === 'left' ? 'seek_back' : 'seek_forward';
+}
+
+export function computeSwipeSliderFillPercent(
+  kind: MobileSwipeZone,
+  percent: number
+): number {
+  if (kind === 'brightness') {
+    const minPct = MIN_BRIGHTNESS * 100;
+    const spanPct = (MAX_BRIGHTNESS - MIN_BRIGHTNESS) * 100;
+    return Math.min(100, Math.max(0, ((percent - minPct) / spanPct) * 100));
+  }
+  return Math.min(100, Math.max(0, percent));
+}
+
+export function clampContextMenuPosition(params: {
+  x: number;
+  y: number;
+  menuWidth: number;
+  menuHeight: number;
+  viewportWidth: number;
+  viewportHeight: number;
+  margin?: number;
+}): { left: number; top: number } {
+  const { x, y, menuWidth, menuHeight, viewportWidth, viewportHeight, margin = 12 } = params;
+  const maxLeft = Math.max(margin, viewportWidth - menuWidth - margin);
+  const maxTop = Math.max(margin, viewportHeight - menuHeight - margin);
+  return {
+    left: Math.round(Math.max(margin, Math.min(x, maxLeft))),
+    top: Math.round(Math.max(margin, Math.min(y, maxTop))),
+  };
+}
+

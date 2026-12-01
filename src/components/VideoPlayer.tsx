@@ -262,13 +262,26 @@ export function VideoPlayer({
   const [localControlsVisible, setLocalControlsVisible] = useState(true);
   const [localSubtitleIndex, setLocalSubtitleIndex] = useState<number>(0);
 
-  // Reset provider state when switching episodes or audio track
+  // Reset provider state & tear down previous episode media when switching episodes or audio track
   useEffect(() => {
     failedProvidersRef.current = [];
     setExcludedProviders([]);
     setSourceIndex(0);
+    setStreamData(null);
     initialSeekDoneRef.current = null;
-    onSubtitleCueChange?.('');
+    onSubtitleCueChangeRef.current?.('');
+    if (hlsRef.current) {
+      hlsRef.current.destroy();
+      hlsRef.current = null;
+    }
+    const video = localVideoRef.current;
+    if (video && initialPositionRef.current <= 1) {
+      try {
+        video.currentTime = 0;
+      } catch {
+        // ignore if media not yet initialized
+      }
+    }
   }, [animeTitle, episodeId, seasonNumber, episodeNumber, audioTrack]);
 
   // Fetch stream metadata silently — preferring local IndexedDB cache when saved offline
@@ -278,6 +291,7 @@ export function VideoPlayer({
     setLoadingStream(true);
     setPlayerError(null);
     setOfflineRecord(null);
+    setStreamData(null);
     setQualityOptions([]);
     setSelectedQualityIndex(-1);
     onQualityLevelsChangeRef.current?.([]);
@@ -568,10 +582,22 @@ export function VideoPlayer({
 
     const isHls = activeSource.isM3U8 || activeSource.url.includes('.m3u8');
 
+    const seekKey = `${episodeId}::${audioTrack}`;
+
     const applyInitialPosition = () => {
-      if (initialSeekDoneRef.current === episodeId) return;
+      if (initialSeekDoneRef.current === seekKey) return;
       const targetPos = initialPositionRef.current;
-      if (targetPos <= 1) return;
+      if (targetPos <= 1) {
+        if (video.currentTime > 1) {
+          try {
+            video.currentTime = 0;
+          } catch {
+            return;
+          }
+        }
+        initialSeekDoneRef.current = seekKey;
+        return;
+      }
       if (Number.isFinite(video.duration) && video.duration > 0) {
         if (targetPos < video.duration - 1) {
           try {
@@ -580,7 +606,7 @@ export function VideoPlayer({
             return;
           }
         }
-        initialSeekDoneRef.current = episodeId;
+        initialSeekDoneRef.current = seekKey;
       }
     };
 
@@ -588,7 +614,7 @@ export function VideoPlayer({
       const hls = new Hls({
         enableWorker: true,
         lowLatencyMode: false,
-        startPosition: initialPositionRef.current > 1 ? initialPositionRef.current : -1,
+        startPosition: initialPositionRef.current > 1 ? initialPositionRef.current : 0,
         startFragPrefetch: true,
         backBufferLength: 60,
         maxBufferLength: 45,
@@ -935,26 +961,18 @@ export function VideoPlayer({
   const handleVideoClick = () => {
     const isTouch =
       lastPointerTypeRef.current === 'touch' ||
-      lastPointerTypeRef.current === 'pen' ||
-      isTouchMobileViewport();
+      lastPointerTypeRef.current === 'pen';
 
     if (onSurfaceTap) {
       onSurfaceTap(isTouch);
       return;
     }
 
-    if (controlsMode === 'custom' && (isTouch || localFullscreen) && localPlaying) {
-      if (!localControlsVisible) {
-        revealLocalControls();
-      } else {
-        clearLocalHideTimer();
-        setLocalControlsVisible(false);
-      }
-      return;
-    }
-
     if (onTogglePlay) {
       onTogglePlay();
+      if (controlsMode === 'custom') {
+        revealLocalControls();
+      }
       return;
     }
     const v = localVideoRef.current;
@@ -963,6 +981,9 @@ export function VideoPlayer({
       void v.play().catch(() => {});
     } else {
       v.pause();
+    }
+    if (controlsMode === 'custom') {
+      revealLocalControls();
     }
   };
 
