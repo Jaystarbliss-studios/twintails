@@ -27,7 +27,12 @@ import type {
   Anime,
   AnimeReview,
   EpisodeStreamSources,
+  PlatformMode,
+  PlatformModeHistoryEntry,
+  PlatformSettings,
   PremiumApplicationEntry,
+  ReferralRedemptionEntry,
+  ReferralUnlockEntry,
   StudentVerificationRequest,
   UserProfile,
   VideoQuality,
@@ -35,6 +40,11 @@ import type {
   WatchlistEntry,
   WatchlistStatus,
 } from '../types/anime';
+import {
+  buildReferralUnlockDocId,
+  DAILY_FREE_EPISODE_LIMIT,
+  DEFAULT_PLATFORM_SETTINGS,
+} from '../utils/dailyAllowanceLogic';
 
 function toMillis(ts: unknown): number {
   if (ts instanceof Timestamp) return ts.toMillis();
@@ -198,6 +208,8 @@ function mapUserProfileDoc(data: Record<string, unknown>, fallbackUid: string): 
     preferredQuality: (data.preferredQuality as VideoQuality) || '1080p',
     autoPlayNext: typeof data.autoPlayNext === 'boolean' ? data.autoPlayNext : true,
     accountStatus: (data.accountStatus as 'active' | 'suspended') || 'active',
+    referralCode: typeof data.referralCode === 'string' && data.referralCode ? data.referralCode : undefined,
+    referredBy: typeof data.referredBy === 'string' && data.referredBy ? data.referredBy : undefined,
     createdAt: toMillis(data.createdAt),
     updatedAt: toMillis(data.updatedAt),
   };
@@ -1158,6 +1170,8 @@ export function subscribeAllUsers(
             preferredQuality: (data.preferredQuality as VideoQuality) || '1080p',
             autoPlayNext: typeof data.autoPlayNext === 'boolean' ? data.autoPlayNext : true,
             accountStatus: (data.accountStatus as 'active' | 'suspended') || 'active',
+            referralCode: typeof data.referralCode === 'string' && data.referralCode ? data.referralCode : undefined,
+            referredBy: typeof data.referredBy === 'string' && data.referredBy ? data.referredBy : undefined,
             createdAt: toMillis(data.createdAt),
             updatedAt: toMillis(data.updatedAt),
           };
@@ -1867,6 +1881,7 @@ export function subscribeMyPremiumApplications(
               'application_submitted',
             stripeSessionId: typeof data.stripeSessionId === 'string' ? data.stripeSessionId : '',
             note: typeof data.note === 'string' ? data.note : '',
+            expiresAt: data.expiresAt ? toMillis(data.expiresAt) : undefined,
             createdAt: toMillis(data.createdAt),
             updatedAt: toMillis(data.updatedAt),
           };
@@ -1905,6 +1920,7 @@ export function subscribeAllPremiumApplications(
               'application_submitted',
             stripeSessionId: typeof data.stripeSessionId === 'string' ? data.stripeSessionId : '',
             note: typeof data.note === 'string' ? data.note : '',
+            expiresAt: data.expiresAt ? toMillis(data.expiresAt) : undefined,
             createdAt: toMillis(data.createdAt),
             updatedAt: toMillis(data.updatedAt),
           };
@@ -1917,4 +1933,171 @@ export function subscribeAllPremiumApplications(
     }
   );
 }
+
+export async function updatePremiumApplicationStatusByAdmin(params: {
+  applicationId: string;
+  paymentStatus: 'active' | 'cancelled';
+  durationDays?: number;
+  note?: string;
+}): Promise<void> {
+  const safeId = params.applicationId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128);
+  const ref = doc(db, 'premiumApplications', safeId);
+  const patch: Record<string, unknown> = {
+    paymentStatus: params.paymentStatus,
+    updatedAt: serverTimestamp(),
+  };
+  if (typeof params.note === 'string') {
+    patch.note = clampString(params.note, 400);
+  }
+  if (params.paymentStatus === 'active') {
+    const days = Math.max(1, Math.min(365, Math.floor(params.durationDays ?? 30)));
+    patch.expiresAt = Timestamp.fromMillis(Date.now() + days * 24 * 60 * 60 * 1000);
+  }
+  try {
+    await updateDoc(ref, patch);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `premiumApplications/${safeId}`);
+  }
+}
+
+// ------------------------------------------------------------------
+// Platform Growth/Referral & Monetization Stage Subscriptions
+// ------------------------------------------------------------------
+
+export function subscribePlatformSettings(
+  onData: (settings: PlatformSettings) => void,
+  onError?: (err: unknown) => void
+): Unsubscribe {
+  const ref = doc(db, 'platformSettings', 'global');
+  return onSnapshot(
+    ref,
+    (snap) => {
+      if (!snap.exists()) {
+        onData({ ...DEFAULT_PLATFORM_SETTINGS, initialized: false });
+        return;
+      }
+      const data = snap.data();
+      const platformMode: PlatformMode =
+        data.platformMode === 'PREMIUM_MODE' ? 'PREMIUM_MODE' : 'REFERRAL_MODE';
+      onData({
+        platformMode,
+        dailyFreeLimit: Math.max(
+          1,
+          Math.min(100, Math.floor(Number(data.dailyFreeLimit) || DAILY_FREE_EPISODE_LIMIT))
+        ),
+        referralRewardsEnabled: platformMode === 'REFERRAL_MODE',
+        referralCampaignVersion: Math.max(1, Math.floor(Number(data.referralCampaignVersion) || 1)),
+        updatedBy: String(data.updatedBy || 'system'),
+        updatedAt: toMillis(data.updatedAt),
+        initialized: true,
+      });
+    },
+    (error) => {
+      if (onError) onError(error);
+      else handleFirestoreError(error, OperationType.GET, 'platformSettings/global');
+    }
+  );
+}
+
+export function subscribePlatformModeHistory(
+  onData: (entries: PlatformModeHistoryEntry[]) => void,
+  onError?: (err: unknown) => void
+): Unsubscribe {
+  return onSnapshot(
+    collection(db, 'platformModeHistory'),
+    (snap) => {
+      const list: PlatformModeHistoryEntry[] = snap.docs
+        .map((d) => {
+          const data = d.data();
+          return {
+            id: String(data.id || d.id),
+            previousMode:
+              data.previousMode === 'PREMIUM_MODE' ? ('PREMIUM_MODE' as const) : ('REFERRAL_MODE' as const),
+            newMode:
+              data.newMode === 'PREMIUM_MODE' ? ('PREMIUM_MODE' as const) : ('REFERRAL_MODE' as const),
+            previousVersion: Number(data.previousVersion) || 1,
+            newVersion: Number(data.newVersion) || 1,
+            adminUid: String(data.adminUid || ''),
+            adminEmail: String(data.adminEmail || ''),
+            changedAt: toMillis(data.changedAt),
+          };
+        })
+        .sort((a, b) => b.changedAt - a.changedAt);
+      onData(list);
+    },
+    (error) => {
+      if (onError) onError(error);
+      else handleFirestoreError(error, OperationType.LIST, 'platformModeHistory');
+    }
+  );
+}
+
+export function subscribeMyReferralUnlock(
+  uid: string,
+  dayKey: string,
+  campaignVersion: number,
+  onData: (unlock: ReferralUnlockEntry | null) => void,
+  onError?: (err: unknown) => void
+): Unsubscribe {
+  const unlockId = buildReferralUnlockDocId(uid, dayKey, campaignVersion);
+  const ref = doc(db, 'referralUnlocks', unlockId);
+  return onSnapshot(
+    ref,
+    (snap) => {
+      if (!snap.exists()) {
+        onData(null);
+        return;
+      }
+      const data = snap.data();
+      onData({
+        id: String(data.id || snap.id),
+        uid: String(data.uid || uid),
+        dayKey: String(data.dayKey || dayKey),
+        campaignVersion: Number(data.campaignVersion) || campaignVersion,
+        redemptionId: String(data.redemptionId || ''),
+        role: data.role === 'invitee' ? 'invitee' : 'referrer',
+        createdAt: toMillis(data.createdAt),
+      });
+    },
+    (error) => {
+      if (onError) onError(error);
+      else handleFirestoreError(error, OperationType.GET, `referralUnlocks/${unlockId}`);
+    }
+  );
+}
+
+export function subscribeMyReferralRedemptions(
+  uid: string,
+  onData: (entries: ReferralRedemptionEntry[]) => void,
+  onError?: (err: unknown) => void
+): Unsubscribe {
+  const q = query(collection(db, 'referralRedemptions'), where('referrerUid', '==', uid));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list: ReferralRedemptionEntry[] = snap.docs
+        .map((d) => {
+          const data = d.data();
+          return {
+            inviteeUid: String(data.inviteeUid || d.id),
+            referrerUid: String(data.referrerUid || uid),
+            referralCode: String(data.referralCode || ''),
+            rewardGranted: Boolean(data.rewardGranted),
+            platformMode:
+              data.platformMode === 'PREMIUM_MODE' ? ('PREMIUM_MODE' as const) : ('REFERRAL_MODE' as const),
+            unlockedDayKey: String(data.unlockedDayKey || ''),
+            campaignVersion: Number(data.campaignVersion) || 1,
+            createdAt: toMillis(data.createdAt),
+          };
+        })
+        .sort((a, b) => b.createdAt - a.createdAt);
+      onData(list);
+    },
+    (error) => {
+      if (onError) onError(error);
+      else handleFirestoreError(error, OperationType.LIST, 'referralRedemptions');
+    }
+  );
+}
+
 

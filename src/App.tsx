@@ -1,9 +1,10 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { AuthProvider, useAuth } from './context/AuthContext';
+import { AuthProvider, PENDING_REFERRAL_STORAGE_KEY, useAuth } from './context/AuthContext';
 import { LibraryProvider } from './context/LibraryContext';
 import { MangaProvider } from './context/MangaContext';
 import { NovelProvider } from './context/NovelContext';
 import { OfflineProvider } from './context/OfflineContext';
+import { isValidReferralCodeFormat, normalizeReferralCode } from './utils/dailyAllowanceLogic';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { Navbar } from './components/Navbar';
 import { MobileBottomNav } from './components/MobileBottomNav';
@@ -93,6 +94,35 @@ function AppShell() {
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
+
+  // Capture dynamic referral query parameter (?ref=CODE) into HttpOnly cookie & clean URL
+  useEffect(() => {
+    const params = new URLSearchParams(locationState.search || '');
+    const rawRef = params.get('ref');
+    if (!rawRef) return;
+
+    const cleanCode = normalizeReferralCode(rawRef);
+    params.delete('ref');
+    const nextSearch = params.toString() ? `?${params.toString()}` : '';
+    const cleanUrl = `${locationState.pathname}${nextSearch}${window.location.hash || ''}`;
+    window.history.replaceState({}, '', cleanUrl);
+    setLocationState((prev) => ({ ...prev, search: nextSearch }));
+
+    if (!isValidReferralCodeFormat(cleanCode)) return;
+
+    try {
+      sessionStorage.setItem(PENDING_REFERRAL_STORAGE_KEY, cleanCode);
+    } catch {
+      // ignore storage errors
+    }
+
+    fetch('/api/referral/capture', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ referralCode: cleanCode }),
+    }).catch(() => {});
+  }, [locationState.pathname, locationState.search]);
 
   // Global mouse-wheel to horizontal-scroll converter for all horizontal rails & playlists across the app
   useEffect(() => {

@@ -96,6 +96,30 @@
       "destination": "/api/app?__route=premium-checkout"
     },
     {
+      "source": "/api/platform/mode",
+      "destination": "/api/app?__route=platform-mode"
+    },
+    {
+      "source": "/api/admin/platform-mode",
+      "destination": "/api/app?__route=admin-platform-mode"
+    },
+    {
+      "source": "/api/referral/capture",
+      "destination": "/api/app?__route=referral-capture"
+    },
+    {
+      "source": "/api/referral/ensure",
+      "destination": "/api/app?__route=referral-ensure"
+    },
+    {
+      "source": "/api/referral/redeem",
+      "destination": "/api/app?__route=referral-redeem"
+    },
+    {
+      "source": "/api/watch/access",
+      "destination": "/api/app?__route=watch-access"
+    },
+    {
       "source": "/api/skip-times",
       "destination": "/api/app?__route=skip-times"
     },

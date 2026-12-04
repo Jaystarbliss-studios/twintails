@@ -7,6 +7,7 @@ export interface EpisodeDownloadOptions {
   episodeNumber: number;
   audioTrack?: 'sub' | 'dub';
   quality?: string;
+  playbackToken?: string;
   signal?: AbortSignal;
   onProgress?: (percent: number | null, phase: 'preparing' | 'downloading' | 'saving') => void;
 }
@@ -67,7 +68,16 @@ function parseRewrittenManifestUrls(manifestText: string): {
 }
 
 async function downloadViaClientFallback(options: EpisodeDownloadOptions): Promise<void> {
-  const { animeTitle, anilistId, seasonNumber, episodeNumber, audioTrack = 'sub', signal, onProgress } = options;
+  const {
+    animeTitle,
+    anilistId,
+    seasonNumber,
+    episodeNumber,
+    audioTrack = 'sub',
+    playbackToken,
+    signal,
+    onProgress,
+  } = options;
 
   onProgress?.(null, 'preparing');
   const params = new URLSearchParams({
@@ -77,18 +87,22 @@ async function downloadViaClientFallback(options: EpisodeDownloadOptions): Promi
     audio: audioTrack,
   });
   if (anilistId) params.set('anilistId', String(anilistId));
+  if (playbackToken) params.set('pt', playbackToken);
 
-  const res = await fetch(`/api/stream?${params.toString()}`, { signal });
+  const res = await fetch(`/api/stream?${params.toString()}`, {
+    signal,
+    headers: playbackToken ? { 'X-Playback-Token': playbackToken } : undefined,
+  });
   const data = (await res.json()) as StreamApiResponse;
   if (!res.ok || !data.sources?.length) {
-    throw new Error('This episode is currently unavailable for download.');
+    throw new Error(data.error || 'This episode is currently unavailable for download.');
   }
 
   const source = data.sources[0];
   const referer = data.headers?.Referer || '';
   const proxiedEntry = `/api/proxy?url=${encodeURIComponent(source.url)}${
     referer ? `&referer=${encodeURIComponent(referer)}` : ''
-  }`;
+  }${playbackToken ? `&pt=${encodeURIComponent(playbackToken)}` : ''}`;
 
   if (!source.isM3U8 && !source.url.includes('.m3u8')) {
     onProgress?.(50, 'downloading');
@@ -146,6 +160,7 @@ export async function downloadEpisodeVideo(options: EpisodeDownloadOptions): Pro
     episodeNumber,
     audioTrack = 'sub',
     quality = '1080p',
+    playbackToken,
     signal,
     onProgress,
   } = options;
@@ -160,8 +175,12 @@ export async function downloadEpisodeVideo(options: EpisodeDownloadOptions): Pro
     quality,
   });
   if (anilistId) params.set('anilistId', String(anilistId));
+  if (playbackToken) params.set('pt', playbackToken);
 
-  const response = await fetch(`/api/stream/download?${params.toString()}`, { signal });
+  const response = await fetch(`/api/stream/download?${params.toString()}`, {
+    signal,
+    headers: playbackToken ? { 'X-Playback-Token': playbackToken } : undefined,
+  });
 
   if (response.status === 501) {
     await downloadViaClientFallback(options);

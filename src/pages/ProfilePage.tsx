@@ -46,6 +46,7 @@ import {
 } from '../utils/dailyAllowanceLogic';
 import { ContinueWatchingRail } from '../components/ContinueWatchingRail';
 import { HorizontalRail } from '../components/HorizontalRail';
+import { ProfileReferralCard } from '../components/ProfileReferralCard';
 
 interface ProfilePageProps {
   onNavigate: (path: string) => void;
@@ -74,6 +75,12 @@ export function ProfilePage({ onNavigate }: ProfilePageProps) {
     loading,
     isAdmin,
     isVerifiedStudent,
+    isActivePremium,
+    platformSettings,
+    referralCode,
+    referralLink,
+    referralUnlockedToday,
+    referralSuccessCount,
     studentVerificationStatus,
     studentVerificationRequest,
     updateAccountProfile,
@@ -557,16 +564,34 @@ export function ProfilePage({ onNavigate }: ProfilePageProps) {
                     Administrator · Unlimited Episodes
                   </span>
                 )}
-                {!isAdmin && !isVerifiedStudent && studentVerificationStatus === 'pending' && (
-                  <span className="text-[11px] font-semibold text-amber-400">
-                    Student Access Pending · {DAILY_FREE_EPISODE_LIMIT} Free Episodes/Day
+                {!isAdmin && !isVerifiedStudent && isActivePremium && (
+                  <span className="text-[11px] font-semibold text-amber-300">
+                    Premium Member · Unlimited Episodes
                   </span>
                 )}
-                {!isAdmin && !isVerifiedStudent && studentVerificationStatus !== 'pending' && (
-                  <span className="text-[11px] font-medium text-slate-400">
-                    Regular Member · {DAILY_FREE_EPISODE_LIMIT} Free Episodes/Day (Resets 8:00 AM WAT)
+                {!isAdmin && !isVerifiedStudent && !isActivePremium && referralUnlockedToday && (
+                  <span className="text-[11px] font-semibold text-emerald-300">
+                    Referral Unlocked Today · Unlimited until 12:00 AM WAT
                   </span>
                 )}
+                {!isAdmin &&
+                  !isVerifiedStudent &&
+                  !isActivePremium &&
+                  !referralUnlockedToday &&
+                  studentVerificationStatus === 'pending' && (
+                    <span className="text-[11px] font-semibold text-amber-400">
+                      Student Access Pending · {DAILY_FREE_EPISODE_LIMIT} Free Episodes/Day (Resets 12:00 AM WAT)
+                    </span>
+                  )}
+                {!isAdmin &&
+                  !isVerifiedStudent &&
+                  !isActivePremium &&
+                  !referralUnlockedToday &&
+                  studentVerificationStatus !== 'pending' && (
+                    <span className="text-[11px] font-medium text-slate-400">
+                      Regular Member · {DAILY_FREE_EPISODE_LIMIT} Free Episodes/Day (Resets 12:00 AM WAT)
+                    </span>
+                  )}
               </div>
               <p className="text-xs sm:text-sm text-slate-400">
                 {firebaseUser?.email} · Member since{' '}
@@ -586,7 +611,11 @@ export function ProfilePage({ onNavigate }: ProfilePageProps) {
             >
               <BrandLogo size={18} variant="mark" />
               <span>
-                {isVerifiedStudent ? 'Student Premium Active' : 'Become a Premium Member'}
+                {isVerifiedStudent
+                  ? 'Student Premium Active'
+                  : isActivePremium
+                  ? 'Premium Active'
+                  : 'Become a Premium Member'}
               </span>
             </button>
             {firebaseUser && isPrimaryAdminEmail(firebaseUser.email) && !firebaseUser.emailVerified && (
@@ -628,6 +657,19 @@ export function ProfilePage({ onNavigate }: ProfilePageProps) {
             </button>
           </div>
         </section>
+
+        {/* Referral Link & Daily Viewing Access Card */}
+        <ProfileReferralCard
+          referralCode={referralCode}
+          referralLink={referralLink}
+          referralUnlockedToday={referralUnlockedToday}
+          referralSuccessCount={referralSuccessCount}
+          platformSettings={platformSettings}
+          isAdmin={isAdmin}
+          isVerifiedStudent={isVerifiedStudent}
+          isActivePremium={isActivePremium}
+          onUpgradeClick={() => setActiveSection('membership')}
+        />
 
         {/* Continue Watching Rail */}
         <ContinueWatchingRail
@@ -1023,8 +1065,22 @@ export function ProfilePage({ onNavigate }: ProfilePageProps) {
                           {new Date(app.createdAt).toLocaleDateString()} · Provider: Stripe
                         </p>
                       </div>
-                      <span className="font-mono text-[11px] font-semibold text-amber-400">
-                        {app.paymentStatus === 'checkout_pending'
+                      <span
+                        className={`font-mono text-[11px] font-semibold ${
+                          app.paymentStatus === 'active'
+                            ? 'text-emerald-400'
+                            : app.paymentStatus === 'cancelled'
+                            ? 'text-rose-400'
+                            : 'text-amber-400'
+                        }`}
+                      >
+                        {app.paymentStatus === 'active'
+                          ? app.expiresAt && app.expiresAt <= Date.now()
+                            ? 'Expired'
+                            : 'Active Premium'
+                          : app.paymentStatus === 'cancelled'
+                          ? 'Cancelled'
+                          : app.paymentStatus === 'checkout_pending'
                           ? 'Checkout Initialized'
                           : 'Application Recorded'}
                       </span>
@@ -1098,7 +1154,7 @@ export function ProfilePage({ onNavigate }: ProfilePageProps) {
                         Access Request Pending Admin Review
                       </p>
                       <p className="text-xs text-slate-400">
-                        Until an administrator approves your request, your account continues with the standard {DAILY_FREE_EPISODE_LIMIT} free episodes per day (resetting at 8:00 AM WAT).
+                        Until an administrator approves your request, your account continues with the standard {DAILY_FREE_EPISODE_LIMIT} free episodes per day (resetting at 12:00 AM WAT).
                       </p>
                     </div>
                   ) : studentVerificationStatus === 'rejected' ? (

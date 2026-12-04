@@ -173,6 +173,81 @@ export interface StudentVerificationRequest {
   updatedAt: number;
 }
 
+export type PlatformMode = 'REFERRAL_MODE' | 'PREMIUM_MODE';
+
+export interface PlatformSettings {
+  platformMode: PlatformMode;
+  dailyFreeLimit: number;
+  referralRewardsEnabled: boolean;
+  referralCampaignVersion: number;
+  updatedBy: string;
+  updatedAt: number;
+  initialized?: boolean;
+}
+
+export interface PlatformModeHistoryEntry {
+  id: string;
+  previousMode: PlatformMode;
+  newMode: PlatformMode;
+  previousVersion: number;
+  newVersion: number;
+  adminUid: string;
+  adminEmail: string;
+  changedAt: number;
+}
+
+export interface ReferralRedemptionEntry {
+  inviteeUid: string;
+  referrerUid: string;
+  referralCode: string;
+  rewardGranted: boolean;
+  platformMode: PlatformMode;
+  unlockedDayKey: string;
+  campaignVersion: number;
+  createdAt: number;
+}
+
+export interface ReferralUnlockEntry {
+  id: string;
+  uid: string;
+  dayKey: string;
+  campaignVersion: number;
+  redemptionId: string;
+  role: 'referrer' | 'invitee';
+  createdAt: number;
+}
+
+export type WatchAccessReason =
+  | 'ADMIN_ACCESS'
+  | 'STUDENT_ACCESS'
+  | 'PREMIUM_ACCESS'
+  | 'REFERRAL_ACCESS'
+  | 'FREE_ACCESS'
+  | 'PREVIOUSLY_COUNTED_EPISODE'
+  | 'REFERRAL_REQUIRED'
+  | 'PREMIUM_REQUIRED';
+
+export interface WatchAccessDecision {
+  allowed: boolean;
+  accessType: 'UNLIMITED' | 'FREE' | 'BLOCKED';
+  reason: WatchAccessReason;
+  platformMode: PlatformMode;
+  referralCampaignVersion: number;
+  dayKey: string;
+  nextResetMs: number;
+  episodesWatched: number;
+  dailyLimit: number;
+  remainingCount: number;
+  startedEpisodeKeys: string[];
+  referralCode?: string;
+  referralLink?: string;
+  referralUnlockedToday?: boolean;
+  isAdmin?: boolean;
+  isVerifiedStudent?: boolean;
+  isActivePremium?: boolean;
+  playbackToken?: string;
+}
+
 export interface PremiumApplicationEntry {
   id: string;
   uid: string;
@@ -186,6 +261,7 @@ export interface PremiumApplicationEntry {
   paymentStatus: 'application_submitted' | 'checkout_pending' | 'active' | 'cancelled';
   stripeSessionId?: string;
   note?: string;
+  expiresAt?: number;
   createdAt: number;
   updatedAt: number;
 }
@@ -199,6 +275,8 @@ export interface UserProfile {
   preferredQuality: VideoQuality;
   autoPlayNext: boolean;
   accountStatus?: 'active' | 'suspended';
+  referralCode?: string;
+  referredBy?: string;
   createdAt: number;
   updatedAt: number;
 }

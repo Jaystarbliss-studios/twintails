@@ -60,6 +60,25 @@ import {
   resolveNovelChapters,
 } from './src/lib/novels/providers/index.ts';
 import { verifyAdminBearerToken } from './src/utils/adminAuthServer.ts';
+import { verifyFirebaseIdToken } from './src/utils/firebaseServerRest.ts';
+import { verifyPlaybackToken } from './src/utils/playbackTokenServer.ts';
+import {
+  buildClearReferralCookieHeader,
+  buildReferralCookieHeader,
+  checkWatchAccessServer,
+  ensureUserReferralCodeServer,
+  getGlobalPlatformSettingsServer,
+  getPlatformModeHistoryServer,
+  isRequestSecure,
+  isSameOriginMutation,
+  mintGuestPreviewAccess,
+  parseCookieHeader,
+  redeemReferralServer,
+  REFERRAL_COOKIE_NAME,
+  resolveRequestOriginFromHeaders,
+  switchGlobalPlatformModeServer,
+} from './src/utils/platformAccessServer.ts';
+import { isValidReferralCodeFormat, normalizeReferralCode } from './src/utils/dailyAllowanceLogic.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -220,7 +239,62 @@ async function startServer() {
     });
   });
 
+  async function authorizeStreamRequest(
+    req: express.Request,
+    options?: { requireUserScope?: boolean }
+  ): Promise<{ ok: boolean; playbackToken?: string; error?: string }> {
+    const rawPt = String(req.query.pt || req.headers['x-playback-token'] || '').trim();
+    if (rawPt) {
+      const check = verifyPlaybackToken(rawPt, {
+        requireUserScope: options?.requireUserScope,
+      });
+      if (check.ok) {
+        return { ok: true, playbackToken: rawPt };
+      }
+      return { ok: false, error: check.error || 'Invalid playback access token.' };
+    }
+
+    const authHeader = req.headers.authorization;
+    const animeSlug = String(req.query.slug || req.query.animeSlug || '').trim();
+    const episodeId = String(req.query.episodeId || req.query.episode || '').trim();
+    if (authHeader && animeSlug && episodeId) {
+      const auth = await verifyFirebaseIdToken(authHeader);
+      if (auth.ok && auth.user) {
+        const decision = await checkWatchAccessServer({
+          verifiedUser: auth.user,
+          animeSlug,
+          episodeId,
+          origin: resolveRequestOriginFromHeaders(req.headers),
+          consume: false,
+        });
+        if (decision.allowed && decision.playbackToken) {
+          return { ok: true, playbackToken: decision.playbackToken };
+        }
+        return {
+          ok: false,
+          error:
+            decision.reason === 'PREMIUM_REQUIRED'
+              ? 'Daily free episode limit reached. Upgrade to Premium or verify Student access.'
+              : 'Daily free episode limit reached. Invite a friend with your referral link to unlock unlimited episodes today.',
+        };
+      }
+    }
+
+    return {
+      ok: false,
+      error: options?.requireUserScope
+        ? 'Sign in and verify episode access before downloading.'
+        : 'Episode playback access denied. Verify watch access first.',
+    };
+  }
+
   app.get('/api/stream/resolve', async (req, res) => {
+    const auth = await authorizeStreamRequest(req);
+    if (!auth.ok) {
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(403).json({ error: auth.error || 'Access denied.', code: 'ACCESS_DENIED' });
+      return;
+    }
     const result = await resolveLicensedStreamQuery({
       animeId: req.query.animeId ? String(req.query.animeId) : undefined,
       slug: req.query.slug ? String(req.query.slug) : undefined,
@@ -229,10 +303,17 @@ async function startServer() {
       episode: req.query.episode ? String(req.query.episode) : undefined,
       audio: req.query.audio ? String(req.query.audio) : undefined,
     });
+    res.setHeader('Cache-Control', 'no-store');
     res.status(result.status).json(result.body);
   });
 
   app.get('/api/stream', async (req, res) => {
+    const auth = await authorizeStreamRequest(req);
+    if (!auth.ok) {
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(403).json({ error: auth.error || 'Access denied.', code: 'ACCESS_DENIED' });
+      return;
+    }
     const result = await extractAnimeStream({
       title: req.query.title ? String(req.query.title) : undefined,
       anilistId: req.query.anilistId ? String(req.query.anilistId) : undefined,
@@ -242,13 +323,17 @@ async function startServer() {
       exclude: req.query.exclude ? String(req.query.exclude) : undefined,
       audio: req.query.audio ? String(req.query.audio) : undefined,
     });
-    if (result.status === 200) {
-      res.setHeader('Cache-Control', 'public, max-age=180, stale-while-revalidate=300');
-    }
+    res.setHeader('Cache-Control', 'no-store');
     res.status(result.status).json(result.body);
   });
 
   app.get('/api/stream/download', async (req, res) => {
+    const auth = await authorizeStreamRequest(req, { requireUserScope: true });
+    if (!auth.ok) {
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(403).json({ error: auth.error || 'Access denied.', code: 'ACCESS_DENIED' });
+      return;
+    }
     await streamEpisodeDownloadToResponse(req, res, {
       title: req.query.title ? String(req.query.title) : undefined,
       anilistId: req.query.anilistId ? String(req.query.anilistId) : undefined,
@@ -545,15 +630,29 @@ async function startServer() {
 
   app.get('/api/proxy', async (req, res) => {
     const kindParam = req.query.kind ? String(req.query.kind) : '';
+    const isImageProxy = kindParam === 'image';
+    const rawPt = String(req.query.pt || req.headers['x-playback-token'] || '').trim();
+    if (!isImageProxy) {
+      const check = verifyPlaybackToken(rawPt);
+      if (!check.ok) {
+        res.setHeader('Cache-Control', 'no-store');
+        res.status(403).json({
+          error: check.error || 'Playback access token required.',
+          code: 'ACCESS_DENIED',
+        });
+        return;
+      }
+    }
     const audioParam = req.query.audio ? String(req.query.audio).toLowerCase() : '';
     const result = await fetchAndProxyStream({
       url: req.query.url ? String(req.query.url) : undefined,
       referer: req.query.referer ? String(req.query.referer) : undefined,
       userAgent: req.headers['user-agent'] ? String(req.headers['user-agent']) : undefined,
       rangeHeader: req.headers.range ? String(req.headers.range) : undefined,
-      kind: kindParam === 'image' ? 'image' : 'stream',
+      kind: isImageProxy ? 'image' : 'stream',
       preferredAudio:
         audioParam === 'dub' ? 'dub' : audioParam === 'sub' ? 'sub' : undefined,
+      playbackToken: isImageProxy ? undefined : rawPt,
     });
 
     for (const [key, val] of Object.entries(result.headers)) {
@@ -659,7 +758,7 @@ async function startServer() {
   });
 
   // ------------------------------------------------------------------
-  // Authoritative Daily Free Anime Episode Allowance (8:00 AM Africa/Lagos Reset)
+  // Authoritative Daily Free Anime Episode Allowance (00:00 AM Africa/Lagos Reset)
   // ------------------------------------------------------------------
   const serverAllowanceLedger = new Map<string, Set<string>>();
 
@@ -725,7 +824,7 @@ async function startServer() {
     res.json({
       dayKey,
       timezone: 'Africa/Lagos',
-      resetHourLocal: '08:00 WAT',
+      resetHourLocal: '00:00 WAT',
       serverNowMs: nowMs,
       nextResetMs,
       maxAllowance: DAILY_FREE_EPISODE_LIMIT,
@@ -775,10 +874,170 @@ async function startServer() {
       ...evaluation,
       dayKey,
       timezone: 'Africa/Lagos',
-      resetHourLocal: '08:00 WAT',
+      resetHourLocal: '00:00 WAT',
       serverNowMs: nowMs,
       nextResetMs,
     });
+  });
+
+  // ------------------------------------------------------------------
+  // Two-Stage Growth/Referral & Premium Platform Mode System
+  // ------------------------------------------------------------------
+  app.get('/api/platform/mode', async (_req, res) => {
+    const settings = await getGlobalPlatformSettingsServer();
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(settings);
+  });
+
+  app.get('/api/admin/platform-mode', async (req, res) => {
+    const authCheck = await verifyAdminBearerToken(req.headers.authorization);
+    if (!authCheck.ok || !authCheck.user) {
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(403).json({ error: authCheck.error || 'Admin access required.' });
+      return;
+    }
+    const [settings, history] = await Promise.all([
+      getGlobalPlatformSettingsServer(authCheck.user.idToken),
+      getPlatformModeHistoryServer(authCheck.user),
+    ]);
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ settings, history });
+  });
+
+  app.post('/api/admin/platform-mode', async (req, res) => {
+    const authCheck = await verifyAdminBearerToken(req.headers.authorization);
+    if (!authCheck.ok || !authCheck.user) {
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(403).json({ error: authCheck.error || 'Admin access required.' });
+      return;
+    }
+    const body = (req.body || {}) as Record<string, unknown>;
+    const rawMode = String(body.platformMode || '').trim();
+    if (rawMode !== 'REFERRAL_MODE' && rawMode !== 'PREMIUM_MODE') {
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(400).json({ error: 'platformMode must be REFERRAL_MODE or PREMIUM_MODE.' });
+      return;
+    }
+    const dailyFreeLimit =
+      body.dailyFreeLimit !== undefined ? Number(body.dailyFreeLimit) : undefined;
+    const result = await switchGlobalPlatformModeServer({
+      verifiedAdmin: authCheck.user,
+      nextMode: rawMode,
+      dailyFreeLimit: Number.isFinite(dailyFreeLimit) ? dailyFreeLimit : undefined,
+    });
+    res.setHeader('Cache-Control', 'no-store');
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error || 'Failed to update platform mode.' });
+      return;
+    }
+    res.json({
+      ok: true,
+      settings: result.settings,
+      historyEntry: result.historyEntry,
+    });
+  });
+
+  app.post('/api/referral/capture', (req, res) => {
+    if (!isSameOriginMutation(req.headers)) {
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(403).json({ error: 'Cross-origin referral capture is not allowed.' });
+      return;
+    }
+    const body = (req.body || {}) as Record<string, unknown>;
+    const cleanCode = normalizeReferralCode(String(body.referralCode || ''));
+    if (!isValidReferralCodeFormat(cleanCode)) {
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(400).json({ error: 'Invalid referral code format.' });
+      return;
+    }
+    res.setHeader('Set-Cookie', buildReferralCookieHeader(cleanCode, isRequestSecure(req.headers)));
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ ok: true, referralCode: cleanCode });
+  });
+
+  app.post('/api/referral/ensure', async (req, res) => {
+    const auth = await verifyFirebaseIdToken(req.headers.authorization);
+    if (!auth.ok || !auth.user) {
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(401).json({ error: auth.error || 'Authentication required.' });
+      return;
+    }
+    const origin = resolveRequestOriginFromHeaders(req.headers);
+    const result = await ensureUserReferralCodeServer(auth.user, origin);
+    res.setHeader('Cache-Control', 'no-store');
+    if (!result.ok) {
+      res.status(500).json({ error: result.error || 'Unable to assign referral code.' });
+      return;
+    }
+    res.json(result);
+  });
+
+  app.post('/api/referral/redeem', async (req, res) => {
+    const auth = await verifyFirebaseIdToken(req.headers.authorization);
+    if (!auth.ok || !auth.user) {
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(401).json({ error: auth.error || 'Authentication required.' });
+      return;
+    }
+    const cookies = parseCookieHeader(req.headers.cookie);
+    const body = (req.body || {}) as Record<string, unknown>;
+    const candidateCode =
+      normalizeReferralCode(cookies[REFERRAL_COOKIE_NAME] || '') ||
+      normalizeReferralCode(String(body.referralCode || ''));
+
+    const result = await redeemReferralServer({
+      verifiedUser: auth.user,
+      referralCode: candidateCode,
+    });
+
+    if (cookies[REFERRAL_COOKIE_NAME]) {
+      res.setHeader('Set-Cookie', buildClearReferralCookieHeader(isRequestSecure(req.headers)));
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(result.ok ? 200 : 400).json(result);
+  });
+
+  app.post('/api/watch/access', async (req, res) => {
+    const body = (req.body || {}) as Record<string, unknown>;
+    const animeSlug = String(body.animeSlug || '').trim().slice(0, 128);
+    const episodeId = String(body.episodeId || '').trim().slice(0, 128);
+    const consume = body.consume !== false;
+
+    if (!animeSlug || !episodeId) {
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(400).json({ error: 'animeSlug and episodeId are required.' });
+      return;
+    }
+
+    const authHeader = req.headers.authorization;
+    if (authHeader) {
+      const auth = await verifyFirebaseIdToken(authHeader);
+      if (!auth.ok || !auth.user) {
+        res.setHeader('Cache-Control', 'no-store');
+        res.status(401).json({ error: auth.error || 'Invalid or expired authentication session.' });
+        return;
+      }
+      const decision = await checkWatchAccessServer({
+        verifiedUser: auth.user,
+        animeSlug,
+        episodeId,
+        origin: resolveRequestOriginFromHeaders(req.headers),
+        consume,
+      });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(decision);
+      return;
+    }
+
+    // Unauthenticated visitors keep the 5-minute guest preview with a guest-scoped token
+    const platformSettings = await getGlobalPlatformSettingsServer();
+    const guestDecision = mintGuestPreviewAccess({
+      animeSlug,
+      episodeId,
+      platformSettings,
+    });
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(guestDecision);
   });
 
   // ------------------------------------------------------------------

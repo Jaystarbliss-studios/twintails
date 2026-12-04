@@ -334,9 +334,43 @@ export function OfflineProvider({ children }: { children: React.ReactNode }) {
       }));
 
       try {
+        let playbackToken = params.playbackToken;
+        if (!playbackToken && firebaseUser) {
+          const idToken = await firebaseUser.getIdToken();
+          const accessRes = await fetch('/api/watch/access', {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${idToken}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              animeSlug: params.animeSlug,
+              episodeId: params.episodeId,
+              consume: false,
+            }),
+            signal: controller.signal,
+          });
+          if (accessRes.ok) {
+            const decision = (await accessRes.json()) as {
+              allowed?: boolean;
+              reason?: string;
+              playbackToken?: string;
+            };
+            if (!decision.allowed) {
+              throw new Error(
+                decision.reason === 'PREMIUM_REQUIRED'
+                  ? 'Daily 10-episode limit reached. Upgrade to Premium or verify Student access to download more episodes today.'
+                  : 'Daily 10-episode limit reached. Invite a friend with your referral link to unlock unlimited episodes today.'
+              );
+            }
+            playbackToken = decision.playbackToken;
+          }
+        }
+
         await downloadEpisodeForOffline({
           ...params,
           audioTrack,
+          playbackToken,
           signal: controller.signal,
           onProgress: (percent, phase) => {
             setActiveDownloads((prev) => {
@@ -372,7 +406,7 @@ export function OfflineProvider({ children }: { children: React.ReactNode }) {
         });
       }
     },
-    [isOnline, notify, refreshOfflineIndex]
+    [firebaseUser, isOnline, notify, refreshOfflineIndex]
   );
 
   const saveEpisodeOffline = useCallback(

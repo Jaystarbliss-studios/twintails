@@ -1,10 +1,13 @@
 import { verifyAdminBearerToken } from '../src/utils/adminAuthServer.ts';
+import { verifyFirebaseIdToken } from '../src/utils/firebaseServerRest.ts';
 import {
   buildDailyEpisodeAllowanceKey,
   DAILY_FREE_EPISODE_LIMIT,
   evaluateEpisodeAllowance,
   getLagosViewingDayKey,
   getNextLagosResetTimestamp,
+  isValidReferralCodeFormat,
+  normalizeReferralCode,
   resolvePremiumPricingForCountry,
   SUPPORTED_PRICING_COUNTRIES,
 } from '../src/utils/dailyAllowanceLogic.ts';
@@ -17,6 +20,30 @@ import {
   buildSocialPreviewHtml,
   resolveRequestOrigin,
 } from '../src/utils/ogMetadata.ts';
+import {
+  buildClearReferralCookieHeader,
+  buildReferralCookieHeader,
+  checkWatchAccessServer,
+  ensureUserReferralCodeServer,
+  getGlobalPlatformSettingsServer,
+  getPlatformModeHistoryServer,
+  isRequestSecure,
+  isSameOriginMutation,
+  mintGuestPreviewAccess,
+  parseCookieHeader,
+  redeemReferralServer,
+  REFERRAL_COOKIE_NAME,
+  resolveRequestOriginFromHeaders,
+  switchGlobalPlatformModeServer,
+} from '../src/utils/platformAccessServer.ts';
+
+function headersToRecord(headers: Headers): Record<string, string | undefined> {
+  const rec: Record<string, string | undefined> = {};
+  headers.forEach((value, key) => {
+    rec[key.toLowerCase()] = value;
+  });
+  return rec;
+}
 
 const serverAllowanceLedger = new Map<string, Set<string>>();
 
@@ -65,7 +92,7 @@ async function handleAllowanceStatus(request: Request, searchParams: URLSearchPa
     {
       dayKey,
       timezone: 'Africa/Lagos',
-      resetHourLocal: '08:00 WAT',
+      resetHourLocal: '00:00 WAT',
       serverNowMs: nowMs,
       nextResetMs,
       maxAllowance: DAILY_FREE_EPISODE_LIMIT,
@@ -145,7 +172,7 @@ async function handleAllowanceConsume(request: Request) {
       ...evaluation,
       dayKey,
       timezone: 'Africa/Lagos',
-      resetHourLocal: '08:00 WAT',
+      resetHourLocal: '00:00 WAT',
       serverNowMs: nowMs,
       nextResetMs,
     },
@@ -348,6 +375,27 @@ export async function GET(request: Request) {
   if (route === 'og-html') {
     return handleSocialPreviewHtml(request, searchParams);
   }
+  if (route === 'platform-mode' || pathname.endsWith('/platform/mode')) {
+    const settings = await getGlobalPlatformSettingsServer();
+    return Response.json(settings, { status: 200, headers: { 'Cache-Control': 'no-store' } });
+  }
+  if (route === 'admin-platform-mode' || pathname.endsWith('/admin/platform-mode')) {
+    const authCheck = await verifyAdminBearerToken(request.headers.get('authorization'));
+    if (!authCheck.ok || !authCheck.user) {
+      return Response.json(
+        { error: authCheck.error || 'Admin access required.' },
+        { status: 403, headers: { 'Cache-Control': 'no-store' } }
+      );
+    }
+    const [settings, history] = await Promise.all([
+      getGlobalPlatformSettingsServer(authCheck.user.idToken),
+      getPlatformModeHistoryServer(authCheck.user),
+    ]);
+    return Response.json(
+      { settings, history },
+      { status: 200, headers: { 'Cache-Control': 'no-store' } }
+    );
+  }
   if (route === 'allowance-status' || pathname.endsWith('/allowance/status')) {
     return handleAllowanceStatus(request, searchParams);
   }
@@ -363,6 +411,187 @@ export async function GET(request: Request) {
 export async function POST(request: Request) {
   const { pathname, searchParams } = new URL(request.url);
   const route = searchParams.get('__route') || '';
+  const headerRec = headersToRecord(request.headers);
+
+  if (route === 'admin-platform-mode' || pathname.endsWith('/admin/platform-mode')) {
+    const authCheck = await verifyAdminBearerToken(request.headers.get('authorization'));
+    if (!authCheck.ok || !authCheck.user) {
+      return Response.json(
+        { error: authCheck.error || 'Admin access required.' },
+        { status: 403, headers: { 'Cache-Control': 'no-store' } }
+      );
+    }
+    let body: Record<string, unknown> = {};
+    try {
+      const parsed = await request.json();
+      if (parsed && typeof parsed === 'object') body = parsed as Record<string, unknown>;
+    } catch {
+      return Response.json(
+        { error: 'Invalid JSON request body.' },
+        { status: 400, headers: { 'Cache-Control': 'no-store' } }
+      );
+    }
+    const rawMode = String(body.platformMode || '').trim();
+    if (rawMode !== 'REFERRAL_MODE' && rawMode !== 'PREMIUM_MODE') {
+      return Response.json(
+        { error: 'platformMode must be REFERRAL_MODE or PREMIUM_MODE.' },
+        { status: 400, headers: { 'Cache-Control': 'no-store' } }
+      );
+    }
+    const dailyFreeLimit =
+      body.dailyFreeLimit !== undefined ? Number(body.dailyFreeLimit) : undefined;
+    const result = await switchGlobalPlatformModeServer({
+      verifiedAdmin: authCheck.user,
+      nextMode: rawMode,
+      dailyFreeLimit: Number.isFinite(dailyFreeLimit) ? dailyFreeLimit : undefined,
+    });
+    if (!result.ok) {
+      return Response.json(
+        { error: result.error || 'Failed to update platform mode.' },
+        { status: result.status, headers: { 'Cache-Control': 'no-store' } }
+      );
+    }
+    return Response.json(
+      { ok: true, settings: result.settings, historyEntry: result.historyEntry },
+      { status: 200, headers: { 'Cache-Control': 'no-store' } }
+    );
+  }
+
+  if (route === 'referral-capture' || pathname.endsWith('/referral/capture')) {
+    if (!isSameOriginMutation(headerRec)) {
+      return Response.json(
+        { error: 'Cross-origin referral capture is not allowed.' },
+        { status: 403, headers: { 'Cache-Control': 'no-store' } }
+      );
+    }
+    let body: Record<string, unknown> = {};
+    try {
+      const parsed = await request.json();
+      if (parsed && typeof parsed === 'object') body = parsed as Record<string, unknown>;
+    } catch {
+      return Response.json(
+        { error: 'Invalid JSON request body.' },
+        { status: 400, headers: { 'Cache-Control': 'no-store' } }
+      );
+    }
+    const cleanCode = normalizeReferralCode(String(body.referralCode || ''));
+    if (!isValidReferralCodeFormat(cleanCode)) {
+      return Response.json(
+        { error: 'Invalid referral code format.' },
+        { status: 400, headers: { 'Cache-Control': 'no-store' } }
+      );
+    }
+    return Response.json(
+      { ok: true, referralCode: cleanCode },
+      {
+        status: 200,
+        headers: {
+          'Cache-Control': 'no-store',
+          'Set-Cookie': buildReferralCookieHeader(cleanCode, isRequestSecure(headerRec)),
+        },
+      }
+    );
+  }
+
+  if (route === 'referral-ensure' || pathname.endsWith('/referral/ensure')) {
+    const auth = await verifyFirebaseIdToken(request.headers.get('authorization'));
+    if (!auth.ok || !auth.user) {
+      return Response.json(
+        { error: auth.error || 'Authentication required.' },
+        { status: 401, headers: { 'Cache-Control': 'no-store' } }
+      );
+    }
+    const origin = resolveRequestOriginFromHeaders(headerRec);
+    const result = await ensureUserReferralCodeServer(auth.user, origin);
+    if (!result.ok) {
+      return Response.json(
+        { error: result.error || 'Unable to assign referral code.' },
+        { status: 500, headers: { 'Cache-Control': 'no-store' } }
+      );
+    }
+    return Response.json(result, { status: 200, headers: { 'Cache-Control': 'no-store' } });
+  }
+
+  if (route === 'referral-redeem' || pathname.endsWith('/referral/redeem')) {
+    const auth = await verifyFirebaseIdToken(request.headers.get('authorization'));
+    if (!auth.ok || !auth.user) {
+      return Response.json(
+        { error: auth.error || 'Authentication required.' },
+        { status: 401, headers: { 'Cache-Control': 'no-store' } }
+      );
+    }
+    let body: Record<string, unknown> = {};
+    try {
+      const parsed = await request.json();
+      if (parsed && typeof parsed === 'object') body = parsed as Record<string, unknown>;
+    } catch {
+      // allow empty body when redeeming strictly from HttpOnly cookie
+    }
+    const cookies = parseCookieHeader(request.headers.get('cookie') || undefined);
+    const candidateCode =
+      normalizeReferralCode(cookies[REFERRAL_COOKIE_NAME] || '') ||
+      normalizeReferralCode(String(body.referralCode || ''));
+
+    const result = await redeemReferralServer({
+      verifiedUser: auth.user,
+      referralCode: candidateCode,
+    });
+
+    const respHeaders: Record<string, string> = { 'Cache-Control': 'no-store' };
+    if (cookies[REFERRAL_COOKIE_NAME]) {
+      respHeaders['Set-Cookie'] = buildClearReferralCookieHeader(isRequestSecure(headerRec));
+    }
+    return Response.json(result, { status: result.ok ? 200 : 400, headers: respHeaders });
+  }
+
+  if (route === 'watch-access' || pathname.endsWith('/watch/access')) {
+    let body: Record<string, unknown> = {};
+    try {
+      const parsed = await request.json();
+      if (parsed && typeof parsed === 'object') body = parsed as Record<string, unknown>;
+    } catch {
+      return Response.json(
+        { error: 'Invalid JSON request body.' },
+        { status: 400, headers: { 'Cache-Control': 'no-store' } }
+      );
+    }
+    const animeSlug = String(body.animeSlug || '').trim().slice(0, 128);
+    const episodeId = String(body.episodeId || '').trim().slice(0, 128);
+    const consume = body.consume !== false;
+    if (!animeSlug || !episodeId) {
+      return Response.json(
+        { error: 'animeSlug and episodeId are required.' },
+        { status: 400, headers: { 'Cache-Control': 'no-store' } }
+      );
+    }
+
+    const authHeader = request.headers.get('authorization');
+    if (authHeader) {
+      const auth = await verifyFirebaseIdToken(authHeader);
+      if (!auth.ok || !auth.user) {
+        return Response.json(
+          { error: auth.error || 'Invalid or expired authentication session.' },
+          { status: 401, headers: { 'Cache-Control': 'no-store' } }
+        );
+      }
+      const decision = await checkWatchAccessServer({
+        verifiedUser: auth.user,
+        animeSlug,
+        episodeId,
+        origin: resolveRequestOriginFromHeaders(headerRec),
+        consume,
+      });
+      return Response.json(decision, { status: 200, headers: { 'Cache-Control': 'no-store' } });
+    }
+
+    const platformSettings = await getGlobalPlatformSettingsServer();
+    const guestDecision = mintGuestPreviewAccess({
+      animeSlug,
+      episodeId,
+      platformSettings,
+    });
+    return Response.json(guestDecision, { status: 200, headers: { 'Cache-Control': 'no-store' } });
+  }
 
   if (route === 'allowance-consume' || pathname.endsWith('/allowance/consume')) {
     return handleAllowanceConsume(request);

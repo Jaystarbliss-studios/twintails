@@ -31,6 +31,7 @@ import { useAuth } from '../context/AuthContext';
 import { useLibrary } from '../context/LibraryContext';
 import { useOffline } from '../context/OfflineContext';
 import { VideoPlayer, type QualityLevelOption } from '../components/VideoPlayer';
+import { WatchLimitModal } from '../components/WatchLimitModal';
 import { WatchPartyPanel, type PartyConnectionStatus } from '../components/WatchPartyPanel';
 import { downloadEpisodeVideo } from '../utils/episodeDownloader';
 import {
@@ -51,8 +52,6 @@ import {
 import {
   getWatchPartyFromFirestore,
   postWatchPartyMessageToFirestore,
-  recordUserDailyAllowanceEpisode,
-  subscribeUserDailyAllowance,
   subscribeWatchPartyMessages,
   subscribeWatchPartyRoom,
   syncWatchPartyRoomToFirestore,
@@ -62,12 +61,8 @@ import {
   resolveMp4StreamUrl,
 } from '../utils/videoQualityLogic';
 import {
-  buildDailyEpisodeAllowanceKey,
   DAILY_FREE_EPISODE_LIMIT,
-  evaluateEpisodeAllowance,
-  formatTimeUntilReset,
   getLagosViewingDayKey,
-  getNextLagosResetTimestamp,
 } from '../utils/dailyAllowanceLogic';
 import type {
   Anime,
@@ -78,6 +73,7 @@ import type {
   Season,
   SubtitleLang,
   VideoQuality,
+  WatchAccessDecision,
   WatchPartyState,
 } from '../types/anime';
 import {
@@ -131,7 +127,6 @@ import {
 } from '../utils/skipTimesLogic';
 
 const clientSkipTimesCache = new Map<string, EpisodeSkipTimes>();
-const ALLOWANCE_STORAGE_PREFIX = 'twintails_daily_allowance_v1_';
 
 interface WatchPageProps {
   slug: string;
@@ -142,7 +137,17 @@ interface WatchPageProps {
 }
 
 export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: WatchPageProps) {
-  const { firebaseUser, profile, isAdmin, isVerifiedStudent, openSignInGate } = useAuth();
+  const {
+    firebaseUser,
+    profile,
+    isAdmin,
+    isVerifiedStudent,
+    isActivePremium,
+    platformSettings,
+    referralLink,
+    referralUnlockedToday,
+    openSignInGate,
+  } = useAuth();
   const {
     getAnimeBySlug,
     fetchOrGetAnimeBySlug,
@@ -528,234 +533,102 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
     useState<PendingTrackSwitchPosition | null>(null);
   const pendingQualitySwitchRef = useRef<PendingTrackSwitchPosition | null>(null);
 
-  // Daily 10-Episode Free Allowance (8:00 AM Africa/Lagos Reset)
-  const isUnlimitedViewer = Boolean(isAdmin || isVerifiedStudent);
-  const [allowanceDayKey, setAllowanceDayKey] = useState<string>(() =>
-    getLagosViewingDayKey(Date.now())
-  );
-  const [startedEpisodesToday, setStartedEpisodesToday] = useState<string[]>(() => {
-    const dk = getLagosViewingDayKey(Date.now());
-    try {
-      const raw = localStorage.getItem(`${ALLOWANCE_STORAGE_PREFIX}${dk}`);
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed)) {
-          return Array.from(new Set(parsed.map((x) => String(x || '').trim()).filter(Boolean)));
-        }
-      }
-    } catch {
-      // ignore
-    }
-    return [];
-  });
-  const [nextResetTimestampMs, setNextResetTimestampMs] = useState<number>(() =>
-    getNextLagosResetTimestamp(Date.now())
-  );
+  // Authoritative Server-Side Episode Access Control (Midnight Africa/Lagos 00:00 WAT)
+  const [watchAccessDecision, setWatchAccessDecision] = useState<WatchAccessDecision | null>(null);
+  const [watchAccessLoading, setWatchAccessLoading] = useState<boolean>(true);
+  const [watchAccessError, setWatchAccessError] = useState<string | null>(null);
+  const [watchAccessNonce, setWatchAccessNonce] = useState<number>(0);
+  const activeDayKeyRef = useRef<string>(getLagosViewingDayKey(Date.now()));
+  const lastEpisodeKeyRef = useRef<string>('');
 
-  // Sync viewing day & server-authoritative daily allowance status
-  useEffect(() => {
-    let cancelled = false;
-    const actorParam = firebaseUser?.uid || clientId;
-    fetch(`/api/allowance/status?actorId=${encodeURIComponent(actorParam)}`)
-      .then((res) => (res.ok ? res.json() : null))
-      .then(
-        (
-          data: {
-            dayKey?: string;
-            nextResetMs?: number;
-            startedEpisodeKeys?: string[];
-          } | null
-        ) => {
-          if (cancelled || !data) return;
-          const serverDay = data.dayKey || getLagosViewingDayKey(Date.now());
-          setAllowanceDayKey(serverDay);
-          if (typeof data.nextResetMs === 'number' && data.nextResetMs > 0) {
-            setNextResetTimestampMs(data.nextResetMs);
-          }
-          if (Array.isArray(data.startedEpisodeKeys)) {
-            setStartedEpisodesToday((prev) => {
-              const merged = Array.from(
-                new Set([...prev, ...data.startedEpisodeKeys!.map((k) => String(k || '').trim())])
-              ).filter(Boolean);
-              if (merged.length === prev.length && merged.every((k, i) => k === prev[i])) {
-                return prev;
-              }
-              try {
-                localStorage.setItem(
-                  `${ALLOWANCE_STORAGE_PREFIX}${serverDay}`,
-                  JSON.stringify(merged)
-                );
-              } catch {
-                // ignore
-              }
-              return merged;
-            });
-          }
-        }
-      )
-      .catch(() => {
-        // fallback to local Africa/Lagos calculation when offline
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [firebaseUser?.uid, clientId, slug, episodeId]);
-
-  // Subscribe to Firestore dailyAllowance document for signed-in users across tabs/devices
-  useEffect(() => {
-    if (!firebaseUser || !isOnline || isUnlimitedViewer) return;
-    const unsub = subscribeUserDailyAllowance(
-      firebaseUser.uid,
-      allowanceDayKey,
-      (remoteKeys) => {
-        setStartedEpisodesToday((prev) => {
-          const merged = Array.from(new Set([...prev, ...remoteKeys])).filter(Boolean);
-          if (merged.length === prev.length && merged.every((k, i) => k === prev[i])) {
-            return prev;
-          }
-          try {
-            localStorage.setItem(
-              `${ALLOWANCE_STORAGE_PREFIX}${allowanceDayKey}`,
-              JSON.stringify(merged)
-            );
-          } catch {
-            // ignore
-          }
-          return merged;
-        });
-      },
-      () => {
-        // ignore transient offline errors
-      }
-    );
-    return () => unsub();
-  }, [firebaseUser, allowanceDayKey, isOnline, isUnlimitedViewer]);
-
-  // Periodically check if 8:00 AM Africa/Lagos reset threshold has been crossed while tab is open
+  // Automatically re-verify access when midnight Africa/Lagos (00:00 WAT) rolls over
   useEffect(() => {
     const timer = window.setInterval(() => {
       const currentDayKey = getLagosViewingDayKey(Date.now());
-      if (currentDayKey !== allowanceDayKey) {
-        setAllowanceDayKey(currentDayKey);
-        setStartedEpisodesToday([]);
-        setNextResetTimestampMs(getNextLagosResetTimestamp(Date.now()));
+      if (currentDayKey !== activeDayKeyRef.current) {
+        activeDayKeyRef.current = currentDayKey;
+        setWatchAccessNonce((n) => n + 1);
       }
     }, 30000);
     return () => window.clearInterval(timer);
-  }, [allowanceDayKey]);
+  }, []);
 
-  const currentEpisodeAllowanceKey = useMemo(
-    () => (anime && episode ? buildDailyEpisodeAllowanceKey(anime.slug, episode.id) : ''),
-    [anime, episode]
-  );
-
-  const allowanceEvaluation = useMemo(
-    () =>
-      evaluateEpisodeAllowance({
-        startedEpisodeKeys: startedEpisodesToday,
-        targetEpisodeKey: currentEpisodeAllowanceKey,
-        isUnlimited: isUnlimitedViewer,
-        maxAllowance: DAILY_FREE_EPISODE_LIMIT,
-      }),
-    [startedEpisodesToday, currentEpisodeAllowanceKey, isUnlimitedViewer]
-  );
-
-  const lastConsumedSyncKeyRef = useRef<string>('');
-
-  // Consume 1 daily episode allowance slot as soon as an allowed episode is opened/started
+  // Verify watch access and mint short-lived signed playback token per episode
   useEffect(() => {
-    if (!anime || !episode || !currentEpisodeAllowanceKey) return;
-    if (!allowanceEvaluation.allowed) return;
-
-    if (allowanceEvaluation.newlyConsumed) {
-      const updated = allowanceEvaluation.updatedStartedEpisodeKeys;
-      setStartedEpisodesToday((prev) => {
-        if (updated.length === prev.length && updated.every((k, i) => k === prev[i])) {
-          return prev;
-        }
-        return updated;
-      });
-      try {
-        localStorage.setItem(
-          `${ALLOWANCE_STORAGE_PREFIX}${allowanceDayKey}`,
-          JSON.stringify(updated)
-        );
-      } catch {
-        // ignore
-      }
-      if (firebaseUser && isOnline) {
-        void recordUserDailyAllowanceEpisode(firebaseUser.uid, allowanceDayKey, updated);
-      }
+    if (!anime || !episode) return;
+    if (!isOnline) {
+      setWatchAccessLoading(false);
+      return;
     }
 
-    // Sync consumption with server-authoritative ledger once per actor/day/episode
-    const actorParam = firebaseUser?.uid || clientId;
-    const syncKey = `${actorParam}__${allowanceDayKey}__${currentEpisodeAllowanceKey}`;
-    if (lastConsumedSyncKeyRef.current === syncKey) return;
-    lastConsumedSyncKeyRef.current = syncKey;
+    const epKey = `${anime.slug}::${episode.id}`;
+    const episodeChanged = lastEpisodeKeyRef.current !== epKey;
+    lastEpisodeKeyRef.current = epKey;
 
-    void fetch('/api/allowance/consume', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        actorId: actorParam,
-        animeSlug: anime.slug,
-        episodeId: episode.id,
-        isUnlimited: isUnlimitedViewer,
-        startedEpisodeKeys: allowanceEvaluation.updatedStartedEpisodeKeys,
-      }),
-    })
-      .then((res) => (res.ok ? res.json() : null))
-      .then(
-        (
-          data: {
-            dayKey?: string;
-            nextResetMs?: number;
-            updatedStartedEpisodeKeys?: string[];
-          } | null
-        ) => {
-          if (!data) return;
-          if (data.dayKey && data.dayKey !== allowanceDayKey) {
-            setAllowanceDayKey(data.dayKey);
-          }
-          if (typeof data.nextResetMs === 'number' && data.nextResetMs > 0) {
-            setNextResetTimestampMs(data.nextResetMs);
-          }
-          if (Array.isArray(data.updatedStartedEpisodeKeys)) {
-            setStartedEpisodesToday((prev) => {
-              const merged = Array.from(
-                new Set([...prev, ...data.updatedStartedEpisodeKeys!])
-              ).filter(Boolean);
-              if (merged.length === prev.length && merged.every((k, i) => k === prev[i])) {
-                return prev;
-              }
-              try {
-                localStorage.setItem(
-                  `${ALLOWANCE_STORAGE_PREFIX}${data.dayKey || allowanceDayKey}`,
-                  JSON.stringify(merged)
-                );
-              } catch {
-                // ignore
-              }
-              return merged;
-            });
-          }
+    let cancelled = false;
+    setWatchAccessLoading(true);
+    setWatchAccessError(null);
+    if (episodeChanged) {
+      setWatchAccessDecision(null);
+    }
+
+    const verifyAccess = async () => {
+      try {
+        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+        if (firebaseUser) {
+          const idToken = await firebaseUser.getIdToken();
+          headers.Authorization = `Bearer ${idToken}`;
         }
-      )
-      .catch(() => {
-        // offline fallback already persisted locally
-      });
+        const res = await fetch('/api/watch/access', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            animeSlug: anime.slug,
+            episodeId: episode.id,
+            consume: true,
+          }),
+        });
+        const data = (await res.json().catch(() => null)) as
+          | (WatchAccessDecision & { error?: string })
+          | null;
+        if (cancelled) return;
+        if (data && typeof data.allowed === 'boolean' && typeof data.reason === 'string') {
+          setWatchAccessDecision(data);
+          setWatchAccessError(null);
+          if (data.dayKey) {
+            activeDayKeyRef.current = data.dayKey;
+          }
+          return;
+        }
+        throw new Error(data?.error || 'Could not verify episode access.');
+      } catch (err) {
+        if (cancelled) return;
+        setWatchAccessError(
+          err instanceof Error ? err.message : 'Unable to verify episode access right now.'
+        );
+      } finally {
+        if (!cancelled) {
+          setWatchAccessLoading(false);
+        }
+      }
+    };
+
+    void verifyAccess();
+    return () => {
+      cancelled = true;
+    };
   }, [
     anime?.slug,
     episode?.id,
-    currentEpisodeAllowanceKey,
-    allowanceEvaluation.allowed,
-    allowanceEvaluation.newlyConsumed,
-    allowanceDayKey,
     firebaseUser,
     isOnline,
-    isUnlimitedViewer,
-    clientId,
+    platformSettings.platformMode,
+    platformSettings.referralCampaignVersion,
+    referralUnlockedToday,
+    isActivePremium,
+    isVerifiedStudent,
+    isAdmin,
+    watchAccessNonce,
   ]);
 
   useEffect(() => {
@@ -787,7 +660,9 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
       !anime ||
       !episode ||
       !firestoreOrBundledSource ||
-      firestoreOrBundledSource.sourceType !== 'unavailable'
+      firestoreOrBundledSource.sourceType !== 'unavailable' ||
+      !watchAccessDecision?.allowed ||
+      !watchAccessDecision.playbackToken
     ) {
       return;
     }
@@ -798,6 +673,7 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
       season: String(episode.seasonNumber),
       episode: String(episode.episodeNumber),
       audio: audioTrack,
+      pt: watchAccessDecision.playbackToken,
     });
     if (anime.anilistId) sp.set('anilistId', String(anime.anilistId));
     fetch(`/api/stream/resolve?${sp.toString()}`)
@@ -823,6 +699,8 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
     episode?.episodeNumber,
     firestoreOrBundledSource?.sourceType,
     audioTrack,
+    watchAccessDecision?.allowed,
+    watchAccessDecision?.playbackToken,
   ]);
 
   const effectiveSource = useMemo(() => {
@@ -2700,6 +2578,10 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
       onNavigate('/downloads');
       return;
     }
+    if (!watchAccessDecision?.allowed || !watchAccessDecision.playbackToken) {
+      notify('error', 'Daily episode limit reached. Unlock access to save this episode offline.');
+      return;
+    }
     await saveEpisodeOffline({
       animeId: anime.id,
       animeSlug: anime.slug,
@@ -2712,12 +2594,17 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
       episodeTitle: episode.title,
       audioTrack: resolvedAudioTrack,
       quality: streamQuality !== 'auto' ? streamQuality : '720p',
+      playbackToken: watchAccessDecision.playbackToken,
     });
   };
 
   const handleDownloadCurrentEpisode = async () => {
     if (!firebaseUser) {
       openSignInGate('offline_download');
+      return;
+    }
+    if (!watchAccessDecision?.allowed || !watchAccessDecision.playbackToken) {
+      notify('error', 'Daily episode limit reached. Unlock access to export this episode.');
       return;
     }
     if (isDownloadingEpisode) {
@@ -2742,6 +2629,7 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
         episodeNumber: episode.episodeNumber,
         audioTrack: resolvedAudioTrack,
         quality: streamQuality !== 'auto' ? streamQuality : quality,
+        playbackToken: watchAccessDecision.playbackToken,
         signal: controller.signal,
         onProgress: (pct) => setDownloadPct(pct),
       });
@@ -2798,29 +2686,50 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
           </div>
 
           <div className="flex flex-wrap items-center gap-4">
-            {/* Daily Episode Allowance Status Indicator */}
+            {/* Daily Episode Allowance & Entitlement Status Indicator */}
             <button
               type="button"
               onClick={() => onNavigate('/profile')}
               title={
-                isUnlimitedViewer
-                  ? 'Unlimited Daily Episodes (Verified Jaystarbliss Studios Student / Admin)'
-                  : `Daily Free Allowance: ${allowanceEvaluation.remainingCount} of ${DAILY_FREE_EPISODE_LIMIT} free episodes remaining today. Resets at 8:00 AM WAT.`
+                isAdmin
+                  ? 'Administrator · Unlimited Daily Episodes'
+                  : isVerifiedStudent
+                  ? 'Verified Jaystarbliss Studios Student · Unlimited Daily Episodes'
+                  : isActivePremium
+                  ? 'Active TwinTails Premium Member · Unlimited Daily Episodes'
+                  : referralUnlockedToday || watchAccessDecision?.reason === 'REFERRAL_ACCESS'
+                  ? 'Referral Unlocked Today · Unlimited Episodes until 12:00 AM WAT'
+                  : firebaseUser
+                  ? `Daily Free Allowance: ${watchAccessDecision?.remainingCount ?? DAILY_FREE_EPISODE_LIMIT} of ${DAILY_FREE_EPISODE_LIMIT} free episodes remaining today. Resets at 12:00 AM WAT.`
+                  : 'Guest Preview: 5-minute preview per episode. Sign in for 10 free episodes daily.'
               }
-              className="inline-flex items-center gap-1.5 p-0 bg-transparent border-0 text-xs font-mono text-slate-300 hover:text-white transition-colors cursor-pointer"
+              className="inline-flex items-center gap-1.5 p-0 bg-transparent border-0 text-xs font-mono text-slate-300 hover:text-white transition-colors cursor-pointer whitespace-nowrap shrink-0"
             >
-              {isUnlimitedViewer ? (
+              {isAdmin ? (
+                <span className="text-emerald-300 font-semibold">Admin · Unlimited</span>
+              ) : isVerifiedStudent ? (
                 <span className="text-emerald-300 font-semibold">
-                  {isVerifiedStudent ? 'Jaystarbliss Student · Unlimited' : 'Admin · Unlimited'}
+                  Jaystarbliss Student · Unlimited
                 </span>
-              ) : (
-                <span>
+              ) : isActivePremium ? (
+                <span className="text-amber-300 font-semibold">Premium · Unlimited</span>
+              ) : referralUnlockedToday ||
+                watchAccessDecision?.reason === 'REFERRAL_ACCESS' ? (
+                <span className="text-emerald-300 font-semibold">
+                  Referral Unlocked Today
+                </span>
+              ) : firebaseUser ? (
+                <span className="tabular-nums">
                   Daily Episodes:{' '}
                   <strong className="text-madder-300">
-                    {allowanceEvaluation.remainingCount}/{DAILY_FREE_EPISODE_LIMIT}
+                    {watchAccessDecision
+                      ? `${watchAccessDecision.remainingCount}/${watchAccessDecision.dailyLimit}`
+                      : `—/${DAILY_FREE_EPISODE_LIMIT}`}
                   </strong>{' '}
                   left
                 </span>
+              ) : (
+                <span className="text-slate-300">Guest Preview · 5 min</span>
               )}
             </button>
 
@@ -2923,57 +2832,45 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
                     : 'relative w-full h-full bg-black'
                 } touch-none`}
               >
-              {!allowanceEvaluation.allowed ? (
-                /* 11th Episode Blocked: Daily Free Episode Allowance Exhausted Notification */
+              {!isPlayingSavedOffline && watchAccessLoading && !watchAccessDecision ? (
+                <div
+                  data-player-interactive="true"
+                  className="relative w-full h-full flex flex-col items-center justify-center bg-[#090A12] p-6 text-center gap-3"
+                >
+                  <Loader2 className="w-7 h-7 text-madder-400 animate-spin" />
+                  <p className="text-xs font-mono uppercase tracking-wider text-slate-300">
+                    Verifying episode access…
+                  </p>
+                </div>
+              ) : !isPlayingSavedOffline && watchAccessError && !watchAccessDecision ? (
                 <div
                   data-player-interactive="true"
                   onPointerDown={(e) => e.stopPropagation()}
                   onClick={(e) => e.stopPropagation()}
-                  className="relative w-full h-full flex flex-col items-center justify-center bg-[#090A12] p-6 sm:p-10 text-center overflow-y-auto"
+                  className="relative w-full h-full flex flex-col items-center justify-center bg-[#090A12] p-6 text-center gap-4"
                 >
-                  {(episode.thumbnail || anime.coverImage) && (
-                    <img
-                      src={episode.thumbnail || anime.coverImage}
-                      alt=""
-                      referrerPolicy="no-referrer"
-                      className="absolute inset-0 w-full h-full object-cover opacity-15 blur-md pointer-events-none"
-                    />
-                  )}
-                  <div className="relative z-10 max-w-lg space-y-4">
-                    <p className="text-xs font-mono font-semibold uppercase tracking-widest text-madder-400">
-                      Daily Free Viewing Limit Reached · {DAILY_FREE_EPISODE_LIMIT}/{DAILY_FREE_EPISODE_LIMIT} Episodes Used
-                    </p>
-                    <h2 className="font-display text-2xl sm:text-3xl font-bold text-white">
-                      You&rsquo;ve Used Your 10 Free Episodes for Today
-                    </h2>
-                    <p className="text-xs sm:text-sm text-slate-300 leading-relaxed">
-                      Your daily allowance of <strong className="text-white">10 free anime episodes</strong> resets automatically at{' '}
-                      <strong className="text-madder-300">8:00 AM West Africa Time</strong> — in{' '}
-                      <strong className="font-mono text-white">
-                        {formatTimeUntilReset(Date.now(), nextResetTimestampMs)}
-                      </strong>.
-                    </p>
-                    <p className="text-xs text-slate-400 leading-relaxed">
-                      You can still reopen and finish any of the 10 episodes you already started today, or enjoy unlimited Manga and Novel chapters while you wait. Verified Jaystarbliss Studios students receive unlimited daily episodes.
-                    </p>
-                    <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
-                      <button
-                        type="button"
-                        onClick={() => onNavigate('/profile?section=membership')}
-                        className="px-4 py-2.5 rounded-lg bg-madder-600 hover:bg-madder-500 border-0 text-xs sm:text-sm font-semibold text-white transition-colors cursor-pointer"
-                      >
-                        Become a Premium Member
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => onNavigate(anime.linkedNovelSlug ? `/novel/${anime.linkedNovelSlug}` : '/manga')}
-                        className="px-4 py-2.5 rounded-lg bg-white/10 hover:bg-white/15 border border-white/15 text-xs sm:text-sm font-medium text-slate-100 transition-colors cursor-pointer"
-                      >
-                        {anime.linkedNovelSlug ? 'Read Related Novel' : 'Read Manga & Novels'}
-                      </button>
-                    </div>
-                  </div>
+                  <p className="text-sm font-semibold text-white">
+                    Unable to verify episode access right now
+                  </p>
+                  <p className="text-xs text-slate-400 max-w-md">{watchAccessError}</p>
+                  <button
+                    type="button"
+                    onClick={() => setWatchAccessNonce((n) => n + 1)}
+                    className="px-4 py-2 rounded-lg bg-madder-600 hover:bg-madder-500 border-0 text-xs font-semibold text-white transition-colors cursor-pointer"
+                  >
+                    Retry Access Check
+                  </button>
                 </div>
+              ) : !isPlayingSavedOffline && watchAccessDecision && !watchAccessDecision.allowed ? (
+                <WatchLimitModal
+                  decision={watchAccessDecision}
+                  fallbackReferralLink={referralLink}
+                  backdropImage={episode.thumbnail || anime.coverImage}
+                  linkedNovelSlug={anime.linkedNovelSlug}
+                  rechecking={watchAccessLoading}
+                  onRecheck={() => setWatchAccessNonce((n) => n + 1)}
+                  onNavigate={onNavigate}
+                />
               ) : effectiveSource.sourceType === 'embed' && activeEmbedUrl ? (
                 /* Authorized Streaming Embed */
                 <iframe
@@ -2998,6 +2895,7 @@ export function WatchPage({ slug, episodeId, returnTo, onGoBack, onNavigate }: W
                       audioTrack={resolvedAudioTrack}
                       preferredQuality={streamQuality}
                       subtitleLang={subtitleLang}
+                      playbackToken={watchAccessDecision?.playbackToken}
                       controlsMode="external"
                       fillContainer={isFullscreen}
                       externalVideoRef={videoRef}

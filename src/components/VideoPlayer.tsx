@@ -85,6 +85,7 @@ export interface VideoPlayerProps {
   videoBrightness?: number;
   disableInternalClick?: boolean;
   isAdmin?: boolean;
+  playbackToken?: string;
   onManageSource?: () => void;
   onTogglePlay?: () => void;
   onSurfaceTap?: (isTouch: boolean) => void;
@@ -102,7 +103,8 @@ export interface VideoPlayerProps {
 function buildProxiedUrl(
   targetUrl: string,
   referer?: string,
-  preferredAudio?: 'sub' | 'dub'
+  preferredAudio?: 'sub' | 'dub',
+  playbackToken?: string
 ): string {
   let base = `/api/proxy?url=${encodeURIComponent(targetUrl)}`;
   if (referer) {
@@ -110,6 +112,9 @@ function buildProxiedUrl(
   }
   if (preferredAudio === 'sub' || preferredAudio === 'dub') {
     base += `&audio=${preferredAudio}`;
+  }
+  if (playbackToken && playbackToken.trim()) {
+    base += `&pt=${encodeURIComponent(playbackToken.trim())}`;
   }
   return base;
 }
@@ -197,6 +202,7 @@ export function VideoPlayer({
   videoBrightness = 1,
   disableInternalClick = false,
   isAdmin = false,
+  playbackToken,
   onManageSource,
   onTogglePlay,
   onSurfaceTap,
@@ -323,7 +329,7 @@ export function VideoPlayer({
         return;
       }
 
-      // 2) Online multi-provider streaming
+      // 2) Online multi-provider streaming (requires server-issued playback token)
       const params = new URLSearchParams({
         title: animeTitle,
         season: String(seasonNumber),
@@ -334,12 +340,18 @@ export function VideoPlayer({
       if (excludedProviders.length > 0) {
         params.set('exclude', excludedProviders.join(','));
       }
+      if (playbackToken) {
+        params.set('pt', playbackToken);
+      }
 
       try {
-        const res = await fetch(`/api/stream?${params.toString()}`, { signal: controller.signal });
+        const res = await fetch(`/api/stream?${params.toString()}`, {
+          signal: controller.signal,
+          headers: playbackToken ? { 'X-Playback-Token': playbackToken } : undefined,
+        });
         const data = (await res.json()) as StreamApiResponse;
         if (!res.ok || !data.sources || data.sources.length === 0) {
-          throw new Error('Unable to load video right now.');
+          throw new Error(data.error || 'Unable to load video right now.');
         }
         if (controller.signal.aborted || cancelled) return;
         setStreamData(data);
@@ -369,6 +381,7 @@ export function VideoPlayer({
     audioTrack,
     excludedProviders,
     reloadNonce,
+    playbackToken,
   ]);
 
   // Create and revoke local Blob URLs for cached offline subtitles
@@ -397,8 +410,8 @@ export function VideoPlayer({
 
   const proxiedStreamUrl = useMemo(() => {
     if (!activeSource || !streamData) return '';
-    return buildProxiedUrl(activeSource.url, streamData.headers?.Referer, audioTrack);
-  }, [activeSource, streamData, audioTrack]);
+    return buildProxiedUrl(activeSource.url, streamData.headers?.Referer, audioTrack, playbackToken);
+  }, [activeSource, streamData, audioTrack, playbackToken]);
 
   const proxiedSubtitles = useMemo(() => {
     if (offlineRecord) return offlineSubtitleUrls;
@@ -407,9 +420,9 @@ export function VideoPlayer({
     return streamData.subtitles.map((sub, idx) => ({
       id: `${sub.lang}-${idx}`,
       lang: sub.lang,
-      src: buildProxiedUrl(sub.url, referer),
+      src: buildProxiedUrl(sub.url, referer, undefined, playbackToken),
     }));
-  }, [offlineRecord, offlineSubtitleUrls, streamData]);
+  }, [offlineRecord, offlineSubtitleUrls, streamData, playbackToken]);
 
   const triggerSilentFailover = useCallback(() => {
     if (streamData && sourceIndex + 1 < streamData.sources.length) {

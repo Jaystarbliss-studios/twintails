@@ -13,6 +13,8 @@
         "preferredQuality": { "type": "string", "enum": ["auto", "1080p", "720p", "480p", "360p", "240p"] },
         "autoPlayNext": { "type": "boolean" },
         "accountStatus": { "type": "string", "enum": ["active", "suspended"] },
+        "referralCode": { "type": "string", "minLength": 8, "maxLength": 8, "pattern": "^[A-Z0-9]{8}$" },
+        "referredBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -327,11 +329,11 @@
     },
     "DailyAllowanceEntry": {
       "title": "DailyAllowanceEntry",
-      "description": "Per-user daily free anime episode allowance record keyed by viewing day YYYY-MM-DD (8:00 AM WAT reset).",
+      "description": "Per-user daily free anime episode allowance record keyed by calendar day YYYY-MM-DD (midnight 00:00 WAT reset).",
       "type": "object",
       "properties": {
         "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "dayKey": { "type": "string", "minLength": 8, "maxLength": 16 },
+        "dayKey": { "type": "string", "minLength": 10, "maxLength": 10, "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
         "startedEpisodeKeys": { "type": "array", "items": { "type": "string" } },
         "usedCount": { "type": "integer" },
         "updatedAt": { "type": "string", "format": "date-time" }
@@ -388,6 +390,7 @@
         "paymentStatus": { "type": "string", "enum": ["application_submitted", "checkout_pending", "active", "cancelled"] },
         "stripeSessionId": { "type": "string", "maxLength": 160 },
         "note": { "type": "string", "maxLength": 400 },
+        "expiresAt": { "type": "string", "format": "date-time" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -460,6 +463,78 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["roomCode", "senderUid", "senderName", "senderPhoto", "text", "createdAt"]
+    },
+    "PlatformSettings": {
+      "title": "PlatformSettings",
+      "description": "Authoritative global platform growth and monetization mode configuration managed strictly by verified admins.",
+      "type": "object",
+      "properties": {
+        "platformMode": { "type": "string", "enum": ["REFERRAL_MODE", "PREMIUM_MODE"] },
+        "dailyFreeLimit": { "type": "integer" },
+        "referralRewardsEnabled": { "type": "boolean" },
+        "referralCampaignVersion": { "type": "integer" },
+        "updatedBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["platformMode", "dailyFreeLimit", "referralRewardsEnabled", "referralCampaignVersion", "updatedBy", "updatedAt"]
+    },
+    "PlatformModeHistoryEntry": {
+      "title": "PlatformModeHistoryEntry",
+      "description": "Append-only audit log of administrator global platform mode switches.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "previousMode": { "type": "string", "enum": ["REFERRAL_MODE", "PREMIUM_MODE"] },
+        "newMode": { "type": "string", "enum": ["REFERRAL_MODE", "PREMIUM_MODE"] },
+        "previousVersion": { "type": "integer" },
+        "newVersion": { "type": "integer" },
+        "adminUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "adminEmail": { "type": "string", "minLength": 3, "maxLength": 160 },
+        "changedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "previousMode", "newMode", "previousVersion", "newVersion", "adminUid", "adminEmail", "changedAt"]
+    },
+    "ReferralCodeEntry": {
+      "title": "ReferralCodeEntry",
+      "description": "Globally unique 8-character referral code ownership registry without PII.",
+      "type": "object",
+      "properties": {
+        "code": { "type": "string", "minLength": 8, "maxLength": 8, "pattern": "^[A-Z0-9]{8}$" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["code", "ownerUid", "createdAt"]
+    },
+    "ReferralRedemptionEntry": {
+      "title": "ReferralRedemptionEntry",
+      "description": "Immutable one-time referral redemption record keyed by invitee UID.",
+      "type": "object",
+      "properties": {
+        "inviteeUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "referrerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "referralCode": { "type": "string", "minLength": 8, "maxLength": 8, "pattern": "^[A-Z0-9]{8}$" },
+        "rewardGranted": { "type": "boolean" },
+        "platformMode": { "type": "string", "enum": ["REFERRAL_MODE", "PREMIUM_MODE"] },
+        "unlockedDayKey": { "type": "string", "minLength": 10, "maxLength": 10, "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
+        "campaignVersion": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["inviteeUid", "referrerUid", "referralCode", "rewardGranted", "platformMode", "unlockedDayKey", "campaignVersion", "createdAt"]
+    },
+    "ReferralUnlockEntry": {
+      "title": "ReferralUnlockEntry",
+      "description": "Same-day unlimited access grant for referrer or invitee tied to dayKey and campaignVersion.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 200, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "dayKey": { "type": "string", "minLength": 10, "maxLength": 10, "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
+        "campaignVersion": { "type": "integer" },
+        "redemptionId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "role": { "type": "string", "enum": ["referrer", "invitee"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "uid", "dayKey", "campaignVersion", "redemptionId", "role", "createdAt"]
     }
   },
   "firestore": {
@@ -562,6 +637,26 @@
     "/watchParties/{roomCode}/messages/{messageId}": {
       "schema": { "$ref": "#/entities/WatchPartyMessage" },
       "description": "Text chat messages scoped to a Watch Party room."
+    },
+    "/platformSettings/{settingId}": {
+      "schema": { "$ref": "#/entities/PlatformSettings" },
+      "description": "Authoritative global platform growth and monetization mode configuration at /platformSettings/global."
+    },
+    "/platformModeHistory/{historyId}": {
+      "schema": { "$ref": "#/entities/PlatformModeHistoryEntry" },
+      "description": "Append-only audit log of admin global mode switches."
+    },
+    "/referralCodes/{code}": {
+      "schema": { "$ref": "#/entities/ReferralCodeEntry" },
+      "description": "Globally unique referral code to ownerUid mapping without PII."
+    },
+    "/referralRedemptions/{inviteeUid}": {
+      "schema": { "$ref": "#/entities/ReferralRedemptionEntry" },
+      "description": "Immutable one-time referral redemption record per invitee UID."
+    },
+    "/referralUnlocks/{unlockId}": {
+      "schema": { "$ref": "#/entities/ReferralUnlockEntry" },
+      "description": "Same-day referral unlimited access grant keyed as {uid}__{dayKey}__v{campaignVersion}."
     }
   }
 }

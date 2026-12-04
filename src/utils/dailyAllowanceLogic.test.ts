@@ -10,24 +10,26 @@ import {
 } from './dailyAllowanceLogic';
 
 describe('dailyAllowanceLogic', () => {
-  it('resets the viewing day key at exactly 8:00 AM Africa/Lagos (07:00 UTC)', () => {
-    // 2026-11-30 07:59:59 WAT == 2026-11-30 06:59:59 UTC -> still belongs to 2026-11-29 viewing day
-    const before8amWat = Date.UTC(2026, 10, 30, 6, 59, 59);
-    assert.equal(getLagosViewingDayKey(before8amWat), '2026-11-29');
+  it('resets the viewing day key at exactly 00:00 Africa/Lagos (23:00 UTC previous day)', () => {
+    // 2026-11-29 23:59:59 WAT == 2026-11-29 22:59:59 UTC -> still belongs to 2026-11-29 viewing day
+    const beforeMidnightWat = Date.UTC(2026, 10, 29, 22, 59, 59);
+    assert.equal(getLagosViewingDayKey(beforeMidnightWat), '2026-11-29');
 
-    // 2026-11-30 08:00:00 WAT == 2026-11-30 07:00:00 UTC -> new 2026-11-30 viewing day
-    const at8amWat = Date.UTC(2026, 10, 30, 7, 0, 0);
-    assert.equal(getLagosViewingDayKey(at8amWat), '2026-11-30');
+    // 2026-11-30 00:00:00 WAT == 2026-11-29 23:00:00 UTC -> new 2026-11-30 viewing day
+    const atMidnightWat = Date.UTC(2026, 10, 29, 23, 0, 0);
+    assert.equal(getLagosViewingDayKey(atMidnightWat), '2026-11-30');
   });
 
-  it('computes the next 8:00 AM Africa/Lagos reset timestamp accurately', () => {
-    const before8amWat = Date.UTC(2026, 10, 30, 6, 30, 0);
-    const nextReset1 = getNextLagosResetTimestamp(before8amWat);
-    assert.equal(nextReset1, Date.UTC(2026, 10, 30, 7, 0, 0));
+  it('computes the next midnight (00:00) Africa/Lagos reset timestamp accurately', () => {
+    // 2026-11-29 23:30:00 WAT == 2026-11-29 22:30:00 UTC -> next midnight is 2026-11-29 23:00:00 UTC
+    const beforeMidnightWat = Date.UTC(2026, 10, 29, 22, 30, 0);
+    const nextReset1 = getNextLagosResetTimestamp(beforeMidnightWat);
+    assert.equal(nextReset1, Date.UTC(2026, 10, 29, 23, 0, 0));
 
-    const after8amWat = Date.UTC(2026, 10, 30, 9, 15, 0);
-    const nextReset2 = getNextLagosResetTimestamp(after8amWat);
-    assert.equal(nextReset2, Date.UTC(2026, 11, 1, 7, 0, 0));
+    // 2026-11-30 10:15:00 WAT == 2026-11-30 09:15:00 UTC -> next midnight is 2026-11-30 23:00:00 UTC
+    const duringDayWat = Date.UTC(2026, 10, 30, 9, 15, 0);
+    const nextReset2 = getNextLagosResetTimestamp(duringDayWat);
+    assert.equal(nextReset2, Date.UTC(2026, 10, 30, 23, 0, 0));
   });
 
   it('allows up to 10 distinct episodes per day and does not double-count re-opened episodes', () => {

@@ -114,7 +114,7 @@ export function PrivacyPolicyPage({ onNavigate }: PrivacyPolicyPageProps) {
                 <li className="flex items-start gap-3">
                   <span className="mt-2 h-1.5 w-1.5 shrink-0 rounded-full bg-madder-400" />
                   <span>
-                    Manage the daily 10-episode free viewing allowance (resetting at 8:00 AM West
+                    Manage the daily 10-episode free viewing allowance (resetting at 12:00 AM West
                     Africa Time) and unlimited access for verified Jaystarbliss Studios students
                   </span>
                 </li>

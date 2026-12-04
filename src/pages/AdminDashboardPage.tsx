@@ -7,12 +7,14 @@ import {
   ChevronDown,
   ChevronUp,
   CreditCard,
+  Crown,
   Film,
   Layers,
   MessageSquare,
   Plus,
   Search,
   Shield,
+  Sparkles,
   Star,
   Trash2,
   Upload,
@@ -54,6 +56,7 @@ import {
   subscribeAllStudentVerifications,
   subscribeAllUsers,
   subscribeVerifiedStudentsRegistry,
+  updatePremiumApplicationStatusByAdmin,
   updateUserAccountStatus,
   type AdminEmailEntry,
 } from '../lib/firestoreService';
@@ -85,12 +88,13 @@ import {
   AniListImporterModal,
   type AniListMediaResult,
 } from '../components/AniListImporterModal';
+import { AdminGrowthStageSection } from '../components/AdminGrowthStageSection';
 
 interface AdminDashboardPageProps {
   onNavigate: (path: string) => void;
 }
 
-type AdminTab = 'anime' | 'manga' | 'genres' | 'reviews' | 'users' | 'students';
+type AdminTab = 'growth' | 'anime' | 'manga' | 'genres' | 'reviews' | 'users' | 'students';
 
 async function compressImageFile(file: File, maxWidth: number): Promise<string> {
   const objectUrl = URL.createObjectURL(file);
@@ -242,7 +246,7 @@ function createEmptyChapter(mangaId: string, chapterNumber: number): MangaChapte
 }
 
 export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
-  const { firebaseUser, isAdmin, loading } = useAuth();
+  const { firebaseUser, isAdmin, loading, platformSettings } = useAuth();
   const {
     catalog,
     activeGenres,
@@ -950,13 +954,14 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
           <div className="flex flex-wrap gap-5">
             {(
               [
+                { id: 'growth', label: 'Growth & Monetization', icon: Sparkles },
                 { id: 'anime', label: 'Catalog & Episodes', icon: Film },
                 { id: 'manga', label: 'Manga & Chapters', icon: BookOpen },
                 { id: 'genres', label: 'Genres', icon: Layers },
                 { id: 'reviews', label: 'Reviews', icon: MessageSquare },
                 {
                   id: 'students',
-                  label: `Student Verification (${studentRequests.filter((r) => r.status === 'pending').length})`,
+                  label: `Student & Premium (${studentRequests.filter((r) => r.status === 'pending').length})`,
                   icon: Award,
                 },
                 { id: 'users', label: 'Users & Roles', icon: Users },
@@ -969,7 +974,7 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                   key={item.id}
                   type="button"
                   onClick={() => setTab(item.id)}
-                  className={`inline-flex items-center gap-2 p-0 pb-1 bg-transparent border-0 border-b-2 text-sm font-semibold transition-colors cursor-pointer ${
+                  className={`inline-flex items-center gap-2 p-0 pb-1 bg-transparent border-0 border-b-2 text-sm font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
                     active
                       ? 'border-madder-500 text-madder-400'
                       : 'border-transparent text-slate-300 hover:text-white'
@@ -984,7 +989,28 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
         </header>
 
         {/* Summary KPIs */}
-        <section className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-6">
+        <section className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-6">
+          <button
+            type="button"
+            onClick={() => setTab('growth')}
+            className="text-left p-0 bg-transparent border-0 cursor-pointer group"
+          >
+            <p className="text-xs text-slate-400 group-hover:text-slate-200 transition-colors">
+              Platform Access Mode
+            </p>
+            <p
+              className={`font-display text-lg font-bold mt-1.5 ${
+                platformSettings.platformMode === 'REFERRAL_MODE'
+                  ? 'text-emerald-300'
+                  : 'text-amber-300'
+              }`}
+            >
+              {platformSettings.platformMode === 'REFERRAL_MODE' ? 'Growth / Referral' : 'Premium Mode'}
+            </p>
+            <p className="text-[11px] font-mono text-slate-400 tabular-nums">
+              Campaign v{platformSettings.referralCampaignVersion}
+            </p>
+          </button>
           <div>
             <p className="text-xs text-slate-400">Anime Titles Live</p>
             <p className="font-display text-2xl font-bold text-white mt-1 tabular-nums">
@@ -1238,6 +1264,11 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
             </div>
           )}
         </section>
+
+        {/* TAB 0: PLATFORM GROWTH & MONETIZATION STAGE */}
+        {tab === 'growth' && (
+          <AdminGrowthStageSection firebaseUser={firebaseUser} onNotify={notify} />
+        )}
 
         {/* TAB 1: ANIME CATALOG & EPISODE / STREAM MANAGER */}
         {tab === 'anime' && (
@@ -3180,26 +3211,112 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                 <p className="text-xs text-slate-500">No premium membership applications logged yet.</p>
               ) : (
                 <div className="divide-y divide-white/[0.06]">
-                  {premiumApplications.map((app) => (
-                    <div
-                      key={app.id}
-                      className="py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
-                    >
-                      <div>
-                        <p className="text-sm font-semibold text-white">
-                          {app.displayName} <span className="text-xs text-slate-400">({app.email})</span>
-                        </p>
-                        <p className="text-xs font-mono text-slate-300 mt-0.5">
-                          Tier: {app.amountFormatted}/month · {app.currency} ({app.countryCode}) ·{' '}
-                          {new Date(app.createdAt).toLocaleString()}
-                        </p>
-                        {app.note && <p className="text-xs text-slate-400 mt-0.5">Note: {app.note}</p>}
+                  {premiumApplications.map((app) => {
+                    const isActive =
+                      app.paymentStatus === 'active' &&
+                      (!app.expiresAt || app.expiresAt > Date.now());
+                    return (
+                      <div
+                        key={app.id}
+                        className="py-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4"
+                      >
+                        <div className="space-y-1 min-w-0">
+                          <div className="flex flex-wrap items-center gap-3">
+                            <p className="text-sm font-semibold text-white">
+                              {app.displayName}{' '}
+                              <span className="text-xs text-slate-400">({app.email})</span>
+                            </p>
+                            <span
+                              className={`text-xs font-mono font-bold uppercase ${
+                                isActive
+                                  ? 'text-emerald-400'
+                                  : app.paymentStatus === 'cancelled'
+                                  ? 'text-rose-400'
+                                  : 'text-amber-400'
+                              }`}
+                            >
+                              {isActive
+                                ? 'ACTIVE PREMIUM'
+                                : app.paymentStatus === 'active'
+                                ? 'EXPIRED'
+                                : app.paymentStatus.toUpperCase()}
+                            </span>
+                          </div>
+                          <p className="text-xs font-mono text-slate-300 tabular-nums">
+                            Tier: {app.amountFormatted}/month · {app.currency} ({app.countryCode}) ·{' '}
+                            {new Date(app.createdAt).toLocaleString()}
+                            {app.expiresAt
+                              ? ` · Expires ${new Date(app.expiresAt).toLocaleDateString()}`
+                              : ''}
+                          </p>
+                          {app.note && (
+                            <p className="text-xs text-slate-400">Note: {app.note}</p>
+                          )}
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-3 shrink-0">
+                          {!isActive && (
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                try {
+                                  await updatePremiumApplicationStatusByAdmin({
+                                    applicationId: app.id,
+                                    paymentStatus: 'active',
+                                    durationDays: 30,
+                                  });
+                                  notify(
+                                    'success',
+                                    `Activated 30-day Premium access for ${app.displayName}.`
+                                  );
+                                } catch (err) {
+                                  notify(
+                                    'error',
+                                    err instanceof Error
+                                      ? err.message
+                                      : 'Could not activate Premium membership.'
+                                  );
+                                }
+                              }}
+                              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 px-3.5 py-2 text-xs font-bold text-white cursor-pointer border-0 whitespace-nowrap shrink-0"
+                            >
+                              <Crown className="w-3.5 h-3.5" />
+                              <span>Activate Premium (30d)</span>
+                            </button>
+                          )}
+
+                          {app.paymentStatus !== 'cancelled' && (
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                try {
+                                  await updatePremiumApplicationStatusByAdmin({
+                                    applicationId: app.id,
+                                    paymentStatus: 'cancelled',
+                                  });
+                                  notify(
+                                    'info',
+                                    `Cancelled Premium membership for ${app.displayName}.`
+                                  );
+                                } catch (err) {
+                                  notify(
+                                    'error',
+                                    err instanceof Error
+                                      ? err.message
+                                      : 'Could not cancel Premium membership.'
+                                  );
+                                }
+                              }}
+                              className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/10 hover:bg-rose-500/20 px-3.5 py-2 text-xs font-bold text-rose-300 cursor-pointer whitespace-nowrap shrink-0"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                              <span>{isActive ? 'Cancel Premium' : 'Mark Cancelled'}</span>
+                            </button>
+                          )}
+                        </div>
                       </div>
-                      <span className="text-xs font-mono font-bold text-amber-400">
-                        {app.paymentStatus.toUpperCase()}
-                      </span>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </div>

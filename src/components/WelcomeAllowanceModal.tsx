@@ -129,11 +129,11 @@ export function WelcomeAllowanceModal() {
               </div>
               <div className="min-w-0">
                 <p className="text-sm sm:text-base font-bold text-white">
-                  Daily 8:00 AM Reset (West Africa Time)
+                  Daily Midnight Reset (12:00 AM WAT)
                 </p>
                 <p className="mt-0.5 text-xs sm:text-[13.5px] leading-relaxed text-[#b2a8ad]">
                   Your {DAILY_FREE_EPISODE_LIMIT}-episode daily anime allowance refreshes
-                  automatically every morning at 8:00 AM WAT.
+                  automatically every midnight at 12:00 AM West Africa Time.
                 </p>
               </div>
             </div>

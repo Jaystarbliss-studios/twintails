@@ -119,7 +119,8 @@ export function sanitizeRefererUrl(rawReferer: string | undefined): string {
 export function buildProxyPath(
   targetUrl: string,
   referer?: string,
-  preferredAudio?: 'sub' | 'dub'
+  preferredAudio?: 'sub' | 'dub',
+  playbackToken?: string
 ): string {
   let base = `/api/proxy?url=${encodeURIComponent(targetUrl)}`;
   if (referer) {
@@ -127,6 +128,9 @@ export function buildProxyPath(
   }
   if (preferredAudio === 'sub' || preferredAudio === 'dub') {
     base += `&audio=${preferredAudio}`;
+  }
+  if (playbackToken && playbackToken.trim()) {
+    base += `&pt=${encodeURIComponent(playbackToken.trim())}`;
   }
   return base;
 }
@@ -202,7 +206,8 @@ export function rewriteM3u8Manifest(
   manifestText: string,
   manifestBaseUrl: string,
   referer?: string,
-  preferredAudio?: 'sub' | 'dub'
+  preferredAudio?: 'sub' | 'dub',
+  playbackToken?: string
 ): string {
   const lines = manifestText.split(/\r?\n/);
 
@@ -221,7 +226,7 @@ export function rewriteM3u8Manifest(
     if (!trimmed) return trimmed;
     try {
       const resolved = new URL(trimmed, manifestBaseUrl).toString();
-      return buildProxyPath(resolved, referer, preferredAudio);
+      return buildProxyPath(resolved, referer, preferredAudio, playbackToken);
     } catch {
       return trimmed;
     }
@@ -324,6 +329,7 @@ export async function fetchAndProxyStream(params: {
   rangeHeader?: string;
   kind?: 'stream' | 'image';
   preferredAudio?: 'sub' | 'dub';
+  playbackToken?: string;
 }): Promise<ProxyFetchResult> {
   const rawUrl = String(params.url || '').trim();
   if (!rawUrl) {
@@ -462,7 +468,8 @@ export async function fetchAndProxyStream(params: {
       manifestText,
       finalUrl,
       referer || undefined,
-      params.preferredAudio
+      params.preferredAudio,
+      params.playbackToken
     );
     return {
       status: 200,
@@ -495,7 +502,8 @@ export async function fetchAndProxyStream(params: {
         textCandidate,
         finalUrl,
         referer || undefined,
-        params.preferredAudio
+        params.preferredAudio,
+        params.playbackToken
       );
       return {
         status: 200,

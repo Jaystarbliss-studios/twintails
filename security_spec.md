@@ -1,25 +1,25 @@
-# Kurohana Security Specification & Adversarial Test Plan
+# TwinTails Security Specification (Growth, Referral & Monetization System)
 
-## 1. Data Invariants
-1. **PII Isolation**: User emails and private account settings live strictly in `/users/{userId}` and can only be read or written by the matching authenticated UID (`request.auth.uid == userId`) or a verified Admin. Non-admins cannot mutate `accountStatus`.
-2. **Duplicate Rating Prevention**: `/reviews/{reviewId}` strictly enforces deterministic document IDs of the form `{animeId}__{userId}` on creation, guaranteeing one review/rating per user per anime at the database level.
-3. **Immutable Ownership & Creation Timestamps**: `userId`, `animeId`, and `createdAt` cannot be reassigned during updates. Timestamps (`createdAt`, `updatedAt`, `lastWatchedAt`) must equal `request.time`.
-4. **Admin Authorization Integrity**: Only a verified admin (`request.auth.token.email == 'stephenokoh47@gmail.com' && request.auth.token.email_verified == true` or document in `/admins/{uid}`) may create, update, or delete `/videoSources/{sourceId}`, `/animeCatalog/{animeId}`, `/siteSettings/{settingId}`, `/admins/{userId}`, or moderate `/reviews/{reviewId}` and `/users/{userId}` account status.
-5. **Strict Key & Boundary Enforcement**: Every collection enforces exact `hasAll`/`hasOnly` field sets, `affectedKeys().hasOnly(...)` update branches, type validation, and string length limits.
-6. **Watch Party Room & Chat Integrity**: Watch Party rooms prohibit unauthenticated scraping (`allow list: if false`), protect `hostUid` immutability, respect `hostOnlyControls`, and enforce `senderUid == request.auth.uid` plus 400-character message bounds on `/watchParties/{roomCode}/messages/{messageId}`.
+## Data Invariants
 
-## 2. Adversarial "Dirty Dozen" Payloads
-1. **Unauthenticated Review Write**: Anonymous client tries `POST /reviews/astral-eclipse__u1` -> `PERMISSION_DENIED`.
-2. **UID Spoofing on Review**: User `u1` creates `/reviews/astral-eclipse__u1` with `userId: "u2"` -> `PERMISSION_DENIED`.
-3. **Duplicate Rating Bypass Attempt**: User `u1` tries creating `/reviews/astral-eclipse__custom` instead of `astral-eclipse__u1` -> `PERMISSION_DENIED`.
-4. **Out-of-Range Rating**: User `u1` submits `rating: 11` or `rating: 0` or `rating: "10"` -> `PERMISSION_DENIED`.
-5. **Shadow Ghost Field Injection**: User `u1` adds `isVerified: true` or `role: "admin"` to `/users/u1` or `/reviews/...` -> `PERMISSION_DENIED`.
-6. **Cross-User PII Read**: User `u2` attempts `get /users/u1` -> `PERMISSION_DENIED`.
-7. **Cross-User Watchlist Mutation**: User `u2` attempts writing `/users/u1/watchlist/astral-eclipse` -> `PERMISSION_DENIED`.
-8. **Invalid Watchlist Status Enum**: User `u1` submits `status: "pirated"` -> `PERMISSION_DENIED`.
-9. **Negative Playback Position**: User `u1` writes `positionSeconds: -15` in `watchHistory` -> `PERMISSION_DENIED`.
-10. **Client Timestamp Forgery**: User `u1` sets `createdAt` to a past timestamp instead of `request.time` -> `PERMISSION_DENIED`.
-11. **Non-Admin Catalog / Video Source Tampering**: Regular user `u1` tries writing `/animeCatalog/astral-eclipse` or `/videoSources/astral-eclipse__ep-1` -> `PERMISSION_DENIED`.
-12. **Unverified Admin Email Spoof**: User with `email: "stephenokoh47@gmail.com"` and `email_verified: false` tries writing `/animeCatalog/...` or `/admins/...` -> `PERMISSION_DENIED`.
-13. **Watch Party Host Hijack**: Non-host `u2` attempts to update playback state when `hostOnlyControls == true` or mutate `hostUid` -> `PERMISSION_DENIED`.
-14. **Self-Un-suspension / Privilege Escalation**: User `u1` attempts updating `accountStatus` on `/users/u1` or writing `/admins/u1` -> `PERMISSION_DENIED`.
+1. **Global Platform Mode Authority**: Only verified administrators (`isAdmin()`) may create or update `/platformSettings/global` or append to `/platformModeHistory/{historyId}`. Ordinary users can read `/platformSettings/global` to display live mode copy, but can never mutate `platformMode`, `dailyFreeLimit`, `referralRewardsEnabled`, or `referralCampaignVersion`.
+2. **Immutable Referral Codes**: Each `/referralCodes/{code}` document is globally unique (`^[A-Z0-9]{8}$`), owned by `request.auth.uid`, and immutable once created. A user's `referralCode` on `/users/{userId}` can be set only once and never modified by the client.
+3. **One-Time Anti-Abuse Referral Redemptions**: `/referralRedemptions/{inviteeUid}` is keyed by the invitee's verified UID, ensuring at most one redemption per account ever. Self-referral (`referrerUid == inviteeUid`), forged codes (missing `/referralCodes/{code}` or mismatched `ownerUid`), and granting rewards during `PREMIUM_MODE` are blocked at the database rule layer.
+4. **Atomic Dual Referral Unlocks**: `/referralUnlocks/{uid}__{dayKey}__v{campaignVersion}` can only be created or updated inside the exact same atomic transaction that creates a brand-new `/referralRedemptions/{inviteeUid}` with `rewardGranted == true`, matching `dayKey` and `campaignVersion`, and strictly for `uid == request.auth.uid` (invitee) or `uid == referrerUid`.
+5. **Monotonic Daily Episode Allowance**: `/users/{userId}/dailyAllowance/{dayKey}` tracks unique watched episodes for the Africa/Lagos midnight (`00:00 WAT`) calendar day. Users can never delete their daily allowance document or decrement `usedCount` / `startedEpisodeKeys.size()`.
+6. **Privilege & Monetization Isolation**: Ordinary users cannot modify `accountStatus`, `verifiedStudents`, `admins`, `adminEmails`, or activate their own `premiumApplications` (`paymentStatus: 'active'`).
+
+## The "Dirty Dozen" Adversarial Payloads (Must Return PERMISSION_DENIED)
+
+1. **Ordinary user switches global mode**: `UPDATE /platformSettings/global` as non-admin with `{ platformMode: "REFERRAL_MODE" }`.
+2. **Admin sets invalid mode enum**: `UPDATE /platformSettings/global` with `{ platformMode: "UNLIMITED_FREE" }`.
+3. **Mode/flag mismatch**: `UPDATE /platformSettings/global` with `{ platformMode: "PREMIUM_MODE", referralRewardsEnabled: true }`.
+4. **Campaign version rollback**: `UPDATE /platformSettings/global` decreasing `referralCampaignVersion` from `3` to `1`.
+5. **Audit log tampering**: `UPDATE` or `DELETE /platformModeHistory/{id}` even as admin.
+6. **Self-referral redemption**: `CREATE /referralRedemptions/userA` as `userA` with `{ inviteeUid: "userA", referrerUid: "userA", referralCode: "CODE1234" }`.
+7. **Forged referral code**: `CREATE /referralRedemptions/userB` referencing non-existent `/referralCodes/FAKECODE`.
+8. **Referral reward during Premium Mode**: `CREATE /referralRedemptions/userB` with `{ rewardGranted: true }` while `/platformSettings/global.platformMode == "PREMIUM_MODE"`.
+9. **Forged standalone referral unlock**: `CREATE /referralUnlocks/userA__2026-12-04__v1` without atomically creating a valid `/referralRedemptions/{inviteeUid}` in the same transaction.
+10. **Daily episode counter reset**: `UPDATE /users/userA/dailyAllowance/2026-12-04` reducing `usedCount` from `10` to `0` or `DELETE` on the allowance doc.
+11. **User mutates own referralCode or referredBy**: `UPDATE /users/userA` changing an existing `referralCode` or `referredBy` field.
+12. **User self-activates Premium or Student badge**: `UPDATE /premiumApplications/{id}` with `{ paymentStatus: "active" }` or `CREATE /verifiedStudents/userA` as non-admin.

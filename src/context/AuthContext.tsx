@@ -16,14 +16,33 @@ import { auth, db, isPrimaryAdminEmail, normalizeEmail } from '../lib/firebase';
 import {
   clearUserProfileCache,
   ensureUserProfile,
+  subscribeMyPremiumApplications,
+  subscribeMyReferralRedemptions,
+  subscribeMyReferralUnlock,
+  subscribePlatformSettings,
   updateUserProfileData,
 } from '../lib/firestoreService';
 import type {
+  PlatformSettings,
+  PremiumApplicationEntry,
+  ReferralRedemptionEntry,
+  ReferralUnlockEntry,
   StudentVerificationRequest,
   StudentVerificationStatus,
   UserProfile,
   VideoQuality,
 } from '../types/anime';
+import {
+  buildReferralShareUrl,
+  DEFAULT_PLATFORM_SETTINGS,
+  getLagosViewingDayKey,
+  isPremiumSubscriptionActive,
+  isReferralUnlockValidForToday,
+  isValidReferralCodeFormat,
+  normalizeReferralCode,
+} from '../utils/dailyAllowanceLogic';
+
+export const PENDING_REFERRAL_STORAGE_KEY = 'twintails_pending_ref_code';
 
 export type SignInGateReason =
   | 'video_5min'
@@ -45,6 +64,12 @@ interface AuthContextValue {
   loading: boolean;
   isAdmin: boolean;
   isVerifiedStudent: boolean;
+  isActivePremium: boolean;
+  platformSettings: PlatformSettings;
+  referralCode: string;
+  referralLink: string;
+  referralUnlockedToday: boolean;
+  referralSuccessCount: number;
   studentVerificationStatus: StudentVerificationStatus;
   studentVerificationRequest: StudentVerificationRequest | null;
   signInGate: SignInGateState;
@@ -59,6 +84,7 @@ interface AuthContextValue {
   resetPassword: (email: string) => Promise<void>;
   sendVerificationEmail: () => Promise<void>;
   logout: () => Promise<void>;
+  triggerReferralRedemption: () => Promise<void>;
   updateAccountProfile: (updates: {
     displayName?: string;
     photoURL?: string;
@@ -192,11 +218,155 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [hasVerifiedStudentDoc, setHasVerifiedStudentDoc] = useState(false);
   const [studentVerificationRequest, setStudentVerificationRequest] =
     useState<StudentVerificationRequest | null>(null);
+  const [premiumApplications, setPremiumApplications] = useState<PremiumApplicationEntry[]>([]);
+  const [platformSettings, setPlatformSettings] = useState<PlatformSettings>(
+    DEFAULT_PLATFORM_SETTINGS
+  );
+  const [referralCode, setReferralCode] = useState('');
+  const [todayReferralUnlock, setTodayReferralUnlock] = useState<ReferralUnlockEntry | null>(null);
+  const [myReferrals, setMyReferrals] = useState<ReferralRedemptionEntry[]>([]);
   const [loading, setLoading] = useState(true);
   const [signInGate, setSignInGate] = useState<SignInGateState>({
     open: false,
     reason: 'video_5min',
   });
+
+  // Live subscription to authoritative global platformSettings/global (immediate mode updates across all views)
+  useEffect(() => {
+    const unsub = subscribePlatformSettings(
+      (nextSettings) => setPlatformSettings(nextSettings),
+      () => {
+        // Fallback to REST read if Firestore listener briefly disconnects
+        fetch('/api/platform/mode', { cache: 'no-store' })
+          .then((r) => (r.ok ? r.json() : null))
+          .then((data) => {
+            if (data && typeof data === 'object' && data.platformMode) {
+              setPlatformSettings(data as PlatformSettings);
+            }
+          })
+          .catch(() => {});
+      }
+    );
+    return () => unsub();
+  }, []);
+
+  const ensureReferralCodeForUser = useCallback(async (user: User, existingCode?: string) => {
+    const cleanExisting = normalizeReferralCode(existingCode || '');
+    if (isValidReferralCodeFormat(cleanExisting)) {
+      setReferralCode(cleanExisting);
+      return cleanExisting;
+    }
+    try {
+      const idToken = await user.getIdToken();
+      const res = await fetch('/api/referral/ensure', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${idToken}`,
+          'Content-Type': 'application/json',
+        },
+      });
+      if (!res.ok) return '';
+      const data = (await res.json()) as { referralCode?: string };
+      const code = normalizeReferralCode(data.referralCode || '');
+      if (isValidReferralCodeFormat(code)) {
+        setReferralCode(code);
+        setProfile((prev) => (prev ? { ...prev, referralCode: code } : prev));
+        return code;
+      }
+    } catch {
+      // ignore transient network errors
+    }
+    return '';
+  }, []);
+
+  const triggerReferralRedemptionForUser = useCallback(async (user: User) => {
+    let fallbackCode = '';
+    try {
+      fallbackCode = normalizeReferralCode(
+        sessionStorage.getItem(PENDING_REFERRAL_STORAGE_KEY) || ''
+      );
+    } catch {
+      fallbackCode = '';
+    }
+    try {
+      const idToken = await user.getIdToken();
+      const res = await fetch('/api/referral/redeem', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          Authorization: `Bearer ${idToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(
+          isValidReferralCodeFormat(fallbackCode) ? { referralCode: fallbackCode } : {}
+        ),
+      });
+      try {
+        sessionStorage.removeItem(PENDING_REFERRAL_STORAGE_KEY);
+      } catch {
+        // ignore
+      }
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        redeemed?: boolean;
+        rewardGranted?: boolean;
+        message?: string;
+      };
+      if (data.redeemed && data.rewardGranted) {
+        window.dispatchEvent(
+          new CustomEvent('twintails:toast', {
+            detail: {
+              type: 'success',
+              message:
+                data.message ||
+                'Unlimited episodes unlocked for today via your referral invitation!',
+            },
+          })
+        );
+      }
+    } catch {
+      // ignore transient errors
+    }
+  }, []);
+
+  const triggerReferralRedemption = useCallback(async () => {
+    if (!auth.currentUser) return;
+    await triggerReferralRedemptionForUser(auth.currentUser);
+  }, [triggerReferralRedemptionForUser]);
+
+  // Live subscriptions for user's Premium applications, active referral unlock for today & campaign version, and referral history
+  useEffect(() => {
+    if (!firebaseUser) {
+      setPremiumApplications([]);
+      setTodayReferralUnlock(null);
+      setMyReferrals([]);
+      setReferralCode('');
+      return;
+    }
+    const todayKey = getLagosViewingDayKey(Date.now());
+    const unsubPremium = subscribeMyPremiumApplications(
+      firebaseUser.uid,
+      (apps) => setPremiumApplications(apps),
+      () => {}
+    );
+    const unsubUnlock = subscribeMyReferralUnlock(
+      firebaseUser.uid,
+      todayKey,
+      platformSettings.referralCampaignVersion,
+      (unlock) => setTodayReferralUnlock(unlock),
+      () => setTodayReferralUnlock(null)
+    );
+    const unsubReferrals = subscribeMyReferralRedemptions(
+      firebaseUser.uid,
+      (list) => setMyReferrals(list),
+      () => {}
+    );
+    return () => {
+      unsubPremium();
+      unsubUnlock();
+      unsubReferrals();
+    };
+  }, [firebaseUser, platformSettings.referralCampaignVersion]);
 
   const openSignInGate = useCallback(
     (
@@ -351,7 +521,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
         try {
           const loaded = await ensureUserProfile(user);
-          if (!disposed) setProfile(loaded);
+          if (!disposed) {
+            setProfile(loaded);
+            void ensureReferralCodeForUser(user, loaded.referralCode);
+          }
         } catch {
           if (!disposed) {
             setProfile({
@@ -365,6 +538,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
               createdAt: Date.now(),
               updatedAt: Date.now(),
             });
+            void ensureReferralCodeForUser(user);
           }
         }
       } else {
@@ -373,6 +547,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         setHasAdminEmailDoc(false);
         setHasVerifiedStudentDoc(false);
         setStudentVerificationRequest(null);
+        setPremiumApplications([]);
+        setTodayReferralUnlock(null);
+        setMyReferrals([]);
+        setReferralCode('');
       }
       if (!disposed) setLoading(false);
     });
@@ -383,20 +561,28 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       cleanupPendingListener();
       unsubscribe();
     };
-  }, []);
+  }, [ensureReferralCodeForUser]);
 
-  const loginWithEmail = useCallback(async (email: string, password: string) => {
-    const cred = await signInWithEmailAndPassword(auth, email.trim(), password);
-    const loaded = await ensureUserProfile(cred.user);
-    setProfile(loaded);
-  }, []);
+  const loginWithEmail = useCallback(
+    async (email: string, password: string) => {
+      const cred = await signInWithEmailAndPassword(auth, email.trim(), password);
+      const loaded = await ensureUserProfile(cred.user);
+      setProfile(loaded);
+      void ensureReferralCodeForUser(cred.user, loaded.referralCode);
+    },
+    [ensureReferralCodeForUser]
+  );
 
-  const registerWithEmail = useCallback(async (email: string, password: string, displayName: string) => {
-    const cred = await createUserWithEmailAndPassword(auth, email.trim(), password);
-    await updateProfile(cred.user, { displayName: displayName.trim() });
-    const loaded = await ensureUserProfile(cred.user, displayName.trim());
-    setProfile(loaded);
-  }, []);
+  const registerWithEmail = useCallback(
+    async (email: string, password: string, displayName: string) => {
+      const cred = await createUserWithEmailAndPassword(auth, email.trim(), password);
+      await updateProfile(cred.user, { displayName: displayName.trim() });
+      const loaded = await ensureUserProfile(cred.user, displayName.trim());
+      setProfile(loaded);
+      void ensureReferralCodeForUser(cred.user, loaded.referralCode);
+    },
+    [ensureReferralCodeForUser]
+  );
 
   const loginWithGoogle = useCallback(async () => {
     const provider = new GoogleAuthProvider();
@@ -404,7 +590,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     const cred = await signInWithPopup(auth, provider);
     const loaded = await ensureUserProfile(cred.user);
     setProfile(loaded);
-  }, []);
+    await ensureReferralCodeForUser(cred.user, loaded.referralCode);
+    await triggerReferralRedemptionForUser(cred.user);
+  }, [ensureReferralCodeForUser, triggerReferralRedemptionForUser]);
 
   const resetPassword = useCallback(async (email: string) => {
     await sendPasswordResetEmail(auth, email.trim());
@@ -425,6 +613,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setHasAdminEmailDoc(false);
     setHasVerifiedStudentDoc(false);
     setStudentVerificationRequest(null);
+    setPremiumApplications([]);
+    setTodayReferralUnlock(null);
+    setMyReferrals([]);
+    setReferralCode('');
   }, []);
 
   const updateAccountProfile = useCallback(
@@ -474,6 +666,30 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       (hasVerifiedStudentDoc || studentVerificationRequest?.status === 'approved')
   );
 
+  const isActivePremium = useMemo(
+    () => Boolean(firebaseUser && isPremiumSubscriptionActive(premiumApplications)),
+    [firebaseUser, premiumApplications]
+  );
+
+  const referralUnlockedToday = useMemo(() => {
+    if (!firebaseUser || !todayReferralUnlock) return false;
+    return isReferralUnlockValidForToday({
+      platformMode: platformSettings.platformMode,
+      referralCampaignVersion: platformSettings.referralCampaignVersion,
+      todayKey: getLagosViewingDayKey(Date.now()),
+      referralUnlockedDate: todayReferralUnlock.dayKey,
+      referralUnlockModeVersion: todayReferralUnlock.campaignVersion,
+    });
+  }, [firebaseUser, todayReferralUnlock, platformSettings.platformMode, platformSettings.referralCampaignVersion]);
+
+  const effectiveReferralCode = referralCode || profile?.referralCode || '';
+  const referralLink = useMemo(() => {
+    if (typeof window === 'undefined' || !effectiveReferralCode) return '';
+    return buildReferralShareUrl(window.location.origin, effectiveReferralCode);
+  }, [effectiveReferralCode]);
+
+  const referralSuccessCount = myReferrals.length;
+
   const studentVerificationStatus: StudentVerificationStatus = isVerifiedStudent
     ? 'approved'
     : studentVerificationRequest?.status || 'none';
@@ -485,6 +701,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       loading,
       isAdmin,
       isVerifiedStudent,
+      isActivePremium,
+      platformSettings,
+      referralCode: effectiveReferralCode,
+      referralLink,
+      referralUnlockedToday,
+      referralSuccessCount,
       studentVerificationStatus,
       studentVerificationRequest,
       signInGate,
@@ -496,6 +718,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       resetPassword,
       sendVerificationEmail,
       logout,
+      triggerReferralRedemption,
       updateAccountProfile,
     }),
     [
@@ -504,6 +727,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       loading,
       isAdmin,
       isVerifiedStudent,
+      isActivePremium,
+      platformSettings,
+      effectiveReferralCode,
+      referralLink,
+      referralUnlockedToday,
+      referralSuccessCount,
       studentVerificationStatus,
       studentVerificationRequest,
       signInGate,
@@ -515,6 +744,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       resetPassword,
       sendVerificationEmail,
       logout,
+      triggerReferralRedemption,
       updateAccountProfile,
     ]
   );

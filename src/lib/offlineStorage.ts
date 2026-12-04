@@ -449,10 +449,21 @@ export async function getOfflineStorageSummary(): Promise<OfflineStorageSummary>
   };
 }
 
-function buildProxiedMediaUrl(url: string, referer?: string): string {
-  if (url.startsWith('/api/proxy')) return url;
-  const base = `/api/proxy?url=${encodeURIComponent(url)}`;
-  return referer ? `${base}&referer=${encodeURIComponent(referer)}` : base;
+function buildProxiedMediaUrl(url: string, referer?: string, playbackToken?: string): string {
+  if (url.startsWith('/api/proxy')) {
+    if (playbackToken && !url.includes('pt=')) {
+      return `${url}&pt=${encodeURIComponent(playbackToken)}`;
+    }
+    return url;
+  }
+  let base = `/api/proxy?url=${encodeURIComponent(url)}`;
+  if (referer) {
+    base += `&referer=${encodeURIComponent(referer)}`;
+  }
+  if (playbackToken) {
+    base += `&pt=${encodeURIComponent(playbackToken)}`;
+  }
+  return base;
 }
 
 export interface SaveOfflineEpisodeParams {
@@ -467,6 +478,7 @@ export interface SaveOfflineEpisodeParams {
   episodeTitle: string;
   audioTrack?: 'sub' | 'dub';
   quality?: string;
+  playbackToken?: string;
   signal?: AbortSignal;
   onProgress?: (percent: number, phase: 'preparing' | 'downloading' | 'saving') => void;
 }
@@ -490,6 +502,7 @@ export async function downloadEpisodeForOffline(
     episodeTitle,
     audioTrack = 'sub',
     quality = '720p',
+    playbackToken,
     signal,
     onProgress,
   } = params;
@@ -507,11 +520,15 @@ export async function downloadEpisodeForOffline(
     audio: audioTrack,
   });
   if (anilistId) search.set('anilistId', String(anilistId));
+  if (playbackToken) search.set('pt', playbackToken);
 
-  const streamRes = await fetch(`/api/stream?${search.toString()}`, { signal });
+  const streamRes = await fetch(`/api/stream?${search.toString()}`, {
+    signal,
+    headers: playbackToken ? { 'X-Playback-Token': playbackToken } : undefined,
+  });
   const streamData = (await streamRes.json()) as StreamApiResponse;
   if (!streamRes.ok || !streamData.sources?.length) {
-    throw new Error('This episode is temporarily unavailable for offline download.');
+    throw new Error(streamData.error || 'This episode is temporarily unavailable for offline download.');
   }
 
   const source = streamData.sources[0];
@@ -527,7 +544,7 @@ export async function downloadEpisodeForOffline(
       const subTargets = streamData.subtitles.slice(0, 4);
       const subResults = await Promise.allSettled(
         subTargets.map(async (sub) => {
-          const r = await fetch(buildProxiedMediaUrl(sub.url, referer), { signal });
+          const r = await fetch(buildProxiedMediaUrl(sub.url, referer, playbackToken), { signal });
           if (!r.ok) return null;
           const vttText = await r.text();
           if (!vttText.trim()) return null;
@@ -541,7 +558,7 @@ export async function downloadEpisodeForOffline(
       }
     }
 
-    const entryUrl = buildProxiedMediaUrl(source.url, referer);
+    const entryUrl = buildProxiedMediaUrl(source.url, referer, playbackToken);
     const isHls = source.isM3U8 || source.url.includes('.m3u8');
 
     if (!isHls) {
